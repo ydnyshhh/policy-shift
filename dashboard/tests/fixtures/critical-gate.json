@@ -1,0 +1,5 @@
+{
+  "fixture": "intentional critical QA failure",
+  "gate": "Q06",
+  "failed": 1
+}

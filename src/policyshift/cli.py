@@ -10,6 +10,7 @@ import typer
 
 from policyshift.actions import ACTION_SCHEMA
 from policyshift.core import VersionedRecord, canonical_json, unique_json_keys
+from policyshift.dashboard import DashboardIndex, SampleDetail, write_dashboard_data
 from policyshift.dataset import (
     DEFAULT_RELEASE,
     DatasetManifest,
@@ -102,6 +103,8 @@ def schema(contract: str = "record") -> None:
         "qa-summary": QASummary.model_json_schema,
         "review-record": ReviewRecord.model_json_schema,
         "reviewer-index": ReviewerIndex.model_json_schema,
+        "dashboard-index": DashboardIndex.model_json_schema,
+        "dashboard-detail": SampleDetail.model_json_schema,
     }
     if contract not in contracts:
         raise typer.BadParameter(f"Choose one of {', '.join(contracts)}.")
@@ -271,6 +274,29 @@ def verify_reviewer(
             "task_count": len(index.tasks),
             "review_status": index.review_status,
             "pack_sha256": index.pack_sha256,
+        }
+    )
+
+
+@export.command("dashboard")
+def dashboard_export(
+    reviewer: Annotated[Path, typer.Option(help="Verified M5 reviewer bundle directory.")],
+    output: Annotated[Path, typer.Option(help="New directory for the static dashboard data.")],
+) -> None:
+    """Build the dashboard data projection from a verified reviewer draft."""
+    try:
+        _require_separate_output(reviewer, output)
+        index = write_dashboard_data(reviewer, output)
+    except (ValueError, OSError) as exc:
+        _echo_json({"status": "invalid", "reason": str(exc)})
+        raise typer.Exit(code=1) from exc
+    _echo_json(
+        {
+            "status": "generated",
+            "draft": True,
+            "release_id": index.release_id,
+            "task_count": len(index.samples),
+            "review_status": index.qa.review_status,
         }
     )
 

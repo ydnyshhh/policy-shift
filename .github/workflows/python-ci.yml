@@ -50,6 +50,29 @@ jobs:
           --dataset artifacts/ci-m4-dataset --qa artifacts/ci-m5-qa --reviews artifacts/ci-m5-reviews
           --output artifacts/ci-m5-draft
       - run: uv run --locked --offline policyshift export verify-reviewer --bundle artifacts/ci-m5-draft
+      - run: >-
+          uv run --locked --offline policyshift export dashboard
+          --reviewer artifacts/ci-m5-draft --output dashboard/public/data
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: dashboard/.node-version
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: dashboard/package.json
+      - run: pnpm install --frozen-lockfile
+        working-directory: dashboard
+      - run: pnpm lint
+        working-directory: dashboard
+      - run: pnpm typecheck
+        working-directory: dashboard
+      - run: pnpm test
+        working-directory: dashboard
+      - run: pnpm build
+        working-directory: dashboard
+      - run: pnpm exec playwright install --with-deps chromium
+        working-directory: dashboard
+      - run: pnpm test:browser
+        working-directory: dashboard
       - uses: actions/upload-artifact@v4
         if: always()
         with:

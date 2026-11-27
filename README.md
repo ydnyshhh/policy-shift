@@ -70,4 +70,16 @@ uv run --locked --offline policyshift export verify-reviewer --bundle artifacts/
 
 The curated draft requires all automated gates to pass and carries 12 pending Q14 records. Its directory and ZIP contain the selected synthetic task views, receipts, verifier evidence, and recorded reference projections. Keep the bundle local until sharing is approved. [QA and review methodology](docs/quality-assurance.md)
 
+## Build the reviewer dashboard
+
+```console
+uv run --locked --offline policyshift export dashboard --reviewer artifacts/curated-reviewer --output dashboard/public/data
+cd dashboard
+pnpm install --frozen-lockfile
+pnpm build
+pnpm preview
+```
+
+Use the Node and pnpm versions pinned in the dashboard. Open the local URL printed by the preview command. The dashboard serves the review-pending draft and its approved reviewer downloads. [Dashboard setup and checks](docs/dashboard.md)
+
 See the [department report contract](docs/department-report.md) and the [research specification](docs/research-specification.md). Apache-2.0 remains proposed pending owner approval.

@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from policyshift.cli import app
 from policyshift.core import canonical_json
+from policyshift.dashboard import DashboardIndex, SampleDetail
 from policyshift.dataset import (
     InitialConfig,
     PackError,
@@ -119,6 +120,27 @@ def test_curated_export_is_deterministic_verified_and_pending(artifacts, tmp_pat
         assert all(
             not name.startswith(("agent/", "trusted/", "reference/")) for name in archive.namelist()
         )
+    dashboard = tmp_path / "dashboard-data"
+    projected = CliRunner().invoke(
+        app, ["export", "dashboard", "--reviewer", str(left), "--output", str(dashboard)]
+    )
+    assert projected.exit_code == 0, projected.output
+    data = DashboardIndex.model_validate_json((dashboard / "index.json").read_bytes())
+    assert data.qa.review_status == "review_pending" and data.qa.counts["passed"] == 312
+    assert len(data.samples) == 12 and data.generated_at is None
+    expected = {"index.json", data.bundle.path}
+    for sample in data.samples:
+        detail = SampleDetail.model_validate_json((dashboard / sample.detail_path).read_bytes())
+        assert detail.reference.trajectory_source == "reference"
+        assert detail.review.review_status == "review_pending"
+        expected.add(sample.detail_path)
+        for download in detail.downloads:
+            assert sha256((dashboard / download.path).read_bytes()).hexdigest() == download.sha256
+            expected.add(download.path)
+    actual = {
+        file.relative_to(dashboard).as_posix() for file in dashboard.rglob("*") if file.is_file()
+    }
+    assert actual == expected
     (left / "reviewer.zip").write_bytes(b"broken archive")
     failed = CliRunner().invoke(app, ["export", "verify-reviewer", "--bundle", str(left)])
     assert failed.exit_code == 1 and json.loads(failed.stdout)["status"] == "invalid"
