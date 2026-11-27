@@ -98,4 +98,4 @@ type Operation = Literal[
     "stop",
     "use_source",
 ]
-ACTION_SCHEMA = TypeAdapter[AgentAction](AgentAction)  # type: ignore[arg-type]
+ACTION_SCHEMA = TypeAdapter[AgentAction](AgentAction.__value__)
