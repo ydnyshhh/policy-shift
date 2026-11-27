@@ -20,6 +20,12 @@ jobs:
       - run: >-
           uv run --locked --offline policyshift run evaluate
           --run artifacts/ci-m1-reference --output artifacts/ci-m2-evaluation
+      - run: uv run --locked --offline policyshift generate --output artifacts/ci-m3-dataset
+      - run: uv run --locked --offline policyshift dataset verify --dataset artifacts/ci-m3-dataset
+      - run: >-
+          uv run --locked --offline policyshift run reference
+          --dataset artifacts/ci-m3-dataset --output artifacts/ci-m3-reference
+      - run: uv run --locked --offline policyshift replay --episode artifacts/ci-m3-reference/restored
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -35,4 +35,16 @@ uv run --locked --offline policyshift schema --contract evaluation
 
 The evaluator replays each episode from its recorded raw actions and scores it against the authored outcome and permission contract. It writes one typed result per variant, including any integrity diagnostics. The command exits nonzero if any reference fails to earn full reward. See the [evaluation contract](docs/evaluation.md).
 
+## Generate and verify the dataset draft
+
+```console
+uv run --locked --offline policyshift generate --output artifacts/skeleton-v1
+uv run --locked --offline policyshift dataset verify --dataset artifacts/skeleton-v1
+uv run --locked --offline policyshift run reference --dataset artifacts/skeleton-v1 --output artifacts/skeleton-references
+uv run --locked --offline policyshift replay --episode artifacts/skeleton-references/restored
+uv run --locked --offline policyshift export reviewer --dataset artifacts/skeleton-v1 --draft --output artifacts/skeleton-reviewer
+```
+
+Use new directories for the pack, reference run and reviewer export. The generated pack contains the three matched development tasks and separate `agent/`, `trusted/` and `reviewer/` views. The draft remains `review_pending` with release QA `not_run`. See the [dataset packaging contract](docs/dataset-packaging.md).
+
 See the [department report contract](docs/department-report.md) and the [research specification](docs/research-specification.md). Apache-2.0 remains proposed pending owner approval.

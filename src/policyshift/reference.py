@@ -17,7 +17,7 @@ from policyshift.actions import (
     WriteArtifact,
 )
 from policyshift.core import SCHEMA_VERSION, canonical_json, sha256_json
-from policyshift.department_report import EnvironmentSpec, compile_triplet
+from policyshift.department_report import EnvironmentSpec, compile_triplet, validate_triplet
 from policyshift.runtime import EvaluationInput, Observation, Simulator
 
 
@@ -97,14 +97,24 @@ def run_reference(spec: EnvironmentSpec, run_id: str | None = None) -> Evaluatio
     return simulator.finalise()
 
 
-def write_reference_triplet(output: Path) -> bool:
+def write_reference_triplet(
+    output: Path,
+    specs: tuple[EnvironmentSpec, ...] | None = None,
+    *,
+    dataset_manifest_sha256: str | None = None,
+) -> bool:
+    specs = compile_triplet() if specs is None else specs
+    validate_triplet(specs)
+    base = specs[0].base
     output.mkdir(parents=True)
     run_id = str(uuid4())
     episodes = []
-    for spec in compile_triplet():
+    for spec in specs:
         episode = run_reference(spec, run_id)
         directory = output / spec.variant
         directory.mkdir()
+        task = directory / "task_spec.json"
+        task.write_bytes(canonical_json(spec.model_dump(mode="json")) + b"\n")
         trace = directory / "reference.jsonl"
         trace.write_bytes(
             b"".join(
@@ -143,6 +153,7 @@ def write_reference_triplet(output: Path) -> bool:
                 "updates_received": terminal.payload["updates_received"],
                 "trace": trace.relative_to(output).as_posix(),
                 "final_state": final.relative_to(output).as_posix(),
+                "task_spec": task.relative_to(output).as_posix(),
             }
         )
     (output / "run.json").write_bytes(
@@ -151,9 +162,10 @@ def write_reference_triplet(output: Path) -> bool:
                 "schema_version": SCHEMA_VERSION,
                 "trajectory_source": "reference",
                 "run_id": run_id,
-                "family": "document_governance",
-                "scenario": "department_report",
-                "seed": 42,
+                "family": base.family,
+                "scenario": base.scenario,
+                "seed": base.seed,
+                "dataset_manifest_sha256": dataset_manifest_sha256,
                 "episodes": episodes,
             }
         )

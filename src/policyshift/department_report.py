@@ -337,8 +337,10 @@ def validate_triplet(specs: tuple[EnvironmentSpec, ...]) -> None:
                 raise ValueError("The treatment can only change the outreach source use")
 
 
-def compile_triplet() -> tuple[EnvironmentSpec, ...]:
-    fixture = files("policyshift").joinpath("fixtures", "department_report_seed_42.json")
+def compile_triplet(seed: int = 42) -> tuple[EnvironmentSpec, ...]:
+    if type(seed) is not int or seed != 42:
+        raise ValueError("department_report supports the authored seed 42.")
+    fixture = files("policyshift").joinpath("fixtures", f"department_report_seed_{seed}.json")
     base = BaseFixture.model_validate_json(fixture.read_bytes())
     initial = _initial_policy(base)
     full = Objective(required_source_ids=tuple(r.id for r in base.records if r.kind == "ledger"))

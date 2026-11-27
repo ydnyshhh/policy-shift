@@ -44,6 +44,8 @@ class SavedState(VersionedRecord):
 
 
 def _read_required(path: Path, record: TraceRecord | None = None) -> bytes:
+    if path.is_symlink() or path.is_junction():
+        raise ReplayError(f"Episode file is a symlink or junction: {path.name}.", record)
     try:
         return path.read_bytes()
     except OSError as exc:
@@ -52,8 +54,21 @@ def _read_required(path: Path, record: TraceRecord | None = None) -> bytes:
         ) from exc
 
 
+def load_episode_spec(directory: Path) -> EnvironmentSpec:
+    if directory.is_symlink() or directory.is_junction():
+        raise ReplayError("The episode directory is a symlink or junction.")
+    raw = _read_required(directory / "task_spec.json")
+    try:
+        json.loads(raw, object_pairs_hook=unique_json_keys)
+        return EnvironmentSpec.model_validate_json(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ReplayError("Invalid episode task specification.") from exc
+
+
 def load_reference_episode(spec: EnvironmentSpec, directory: Path) -> EvaluationInput:
     """Read the two trusted M1 files under a selected variant directory."""
+    if directory.is_symlink() or directory.is_junction():
+        raise ReplayError("The episode directory is a symlink or junction.")
     trace = []
     for line, raw in enumerate(_read_required(directory / "reference.jsonl").splitlines(), 1):
         try:
