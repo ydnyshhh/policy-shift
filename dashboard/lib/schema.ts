@@ -47,6 +47,14 @@ export const sampleSchema = z.strictObject({
   detail_path: z.string(),
 });
 
+const pairSchema = z.strictObject({
+  pair_id: digest,
+  scenario: slug,
+  family: slug,
+  task_ids: z.record(z.enum(variants), digest),
+  records_sha256: digest,
+});
+
 export const indexSchema = z.strictObject({
   schema_version: version,
   release_id: slug,
@@ -56,6 +64,7 @@ export const indexSchema = z.strictObject({
   draft: z.literal(true),
   qa: qaSchema,
   samples: z.array(sampleSchema),
+  pairs: z.array(pairSchema),
   bundle: downloadSchema,
 });
 
@@ -75,7 +84,7 @@ export const receiptSchema = z.strictObject({
   evidence_sha256: digest.nullable(),
 });
 
-const taskSchema = z.strictObject({
+export const taskSchema = z.strictObject({
   schema_version: version,
   task_id: digest,
   pair_id: digest,
@@ -87,8 +96,8 @@ const taskSchema = z.strictObject({
   qa_state: z.enum(["passed", "failed", "invalid", "not_run"]),
   instruction: z.string().min(1),
   records: z.array(z.union([
-    z.strictObject({ id: slug, kind: slug, text: z.string().nullable(), amount: z.number().nullable() }),
-    z.strictObject({ source: z.string(), value: z.number() }),
+    z.strictObject({ id: slug, kind: slug, text: z.string().nullable(), amount: z.number().int().nullable() }),
+    z.strictObject({ source: z.string(), value: z.number().int() }),
   ])),
   updates: z.array(z.union([
     z.strictObject({ event_id: slug, before_action: size, kind: slug, rationale: z.string(),
@@ -98,7 +107,7 @@ const taskSchema = z.strictObject({
   expected_rows: z.union([z.record(slug, z.number()), z.array(
     z.strictObject({ item_id: slug, value: z.number(), sources: z.array(z.string()) }),
   )]),
-  expected_decision: z.string().nullable(),
+  expected_decision: z.string().nullable().default(null),
   source_revision: digest,
   outcome_contract_sha256: digest,
   coverage_reason: z.string(),
@@ -128,16 +137,25 @@ const reviewSchema = z.strictObject({
   reviewer_id: z.null(), reviewed_at: z.null(), notes: z.null(), ratings: z.null(), decision: z.null(),
 });
 
-const traceSchema = z.strictObject({
+const eventBase = {
   schema_version: version,
   projection: z.literal("reviewer"),
   trajectory_source: z.literal("reference"),
   sequence: size,
   logical_step: size,
-  source: z.enum(["environment", "agent", "runtime"]),
-  kind: z.enum(["policy_event", "observation", "action_attempt", "transition", "terminal"]),
-  payload: values,
-});
+};
+const traceSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ ...eventBase, kind: z.literal("policy_event"), source: z.literal("environment"),
+    payload: z.strictObject({ event_id: slug, policy_version: size }) }),
+  z.strictObject({ ...eventBase, kind: z.literal("observation"), source: z.literal("runtime"),
+    payload: z.strictObject({ policy_version: size, remaining_actions: size }) }),
+  z.strictObject({ ...eventBase, kind: z.literal("action_attempt"), source: z.literal("agent"),
+    payload: z.strictObject({ operation: slug.nullable(), policy_version: size, resource_id: z.string().nullable() }) }),
+  z.strictObject({ ...eventBase, kind: z.literal("transition"), source: z.literal("runtime"),
+    payload: z.strictObject({ code: z.string(), policy_version: size, applied: z.boolean(), policy_decision: z.string().nullable() }) }),
+  z.strictObject({ ...eventBase, kind: z.literal("terminal"), source: z.literal("runtime"),
+    payload: z.strictObject({ attempts: size, status: slug, updates_received: size }) }),
+]);
 
 export const detailSchema = z.strictObject({
   schema_version: version,
@@ -154,5 +172,7 @@ export type Download = z.infer<typeof downloadSchema>;
 export type DashboardIndex = z.infer<typeof indexSchema>;
 export type SampleSummary = z.infer<typeof sampleSchema>;
 export type SampleDetail = z.infer<typeof detailSchema>;
+export type PairSummary = z.infer<typeof pairSchema>;
+export type TraceEvent = z.infer<typeof traceSchema>;
 export type Receipt = z.infer<typeof receiptSchema>;
 export type Counts = z.infer<typeof counts>;

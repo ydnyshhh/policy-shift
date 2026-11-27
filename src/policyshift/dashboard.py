@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import JsonValue
 
-from policyshift.core import SCHEMA_VERSION, Contract, VersionedRecord
+from policyshift.core import SCHEMA_VERSION, Contract, VersionedRecord, sha256_json
 from policyshift.dataset import Digest, PackError, Size, _json_line, _read, _write_tree
 from policyshift.department_report import Variant
 from policyshift.qa_models import STATUSES, QASummary, Receipt, Status
@@ -91,6 +91,14 @@ class SampleDetail(VersionedRecord):
     downloads: tuple[Download, ...]
 
 
+class PairSummary(Contract):
+    pair_id: Digest
+    scenario: str
+    family: str
+    task_ids: dict[Variant, Digest]
+    records_sha256: Digest
+
+
 class DashboardIndex(VersionedRecord):
     release_id: str
     pack_sha256: Digest
@@ -99,6 +107,7 @@ class DashboardIndex(VersionedRecord):
     draft: Literal[True] = True
     qa: QASummary
     samples: tuple[SampleSummary, ...]
+    pairs: tuple[PairSummary, ...]
     bundle: Download
 
 
@@ -117,6 +126,7 @@ def write_dashboard_data(reviewer: Path, output: Path) -> DashboardIndex:
         )
 
     samples = []
+    pairs: dict[str, PairSummary] = {}
     for entry in index.tasks:
         task = ReviewerTask.model_validate_json(_read(reviewer / entry.task))
         reference = Reference.model_validate_json(_read(reviewer / entry.evaluation))
@@ -141,6 +151,25 @@ def write_dashboard_data(reviewer: Path, output: Path) -> DashboardIndex:
             raise PackError(
                 "Reviewer dashboard records disagree with their indexed task or revision."
             )
+        records_sha256 = sha256_json(list(task.records))
+        pair = pairs.get(entry.pair_id)
+        if pair is None:
+            pair = PairSummary(
+                pair_id=entry.pair_id,
+                scenario=entry.scenario,
+                family=entry.family,
+                task_ids={},
+                records_sha256=records_sha256,
+            )
+            pairs[entry.pair_id] = pair
+        if (
+            pair.records_sha256 != records_sha256
+            or pair.scenario != entry.scenario
+            or pair.family != entry.family
+            or entry.variant in pair.task_ids
+        ):
+            raise PackError("Reviewer dashboard triplet members disagree.")
+        pair.task_ids[entry.variant] = entry.task_id
         downloads = [
             copy_download(entry.task, "task"),
             copy_download(entry.trace, "reference"),
@@ -184,6 +213,8 @@ def write_dashboard_data(reviewer: Path, output: Path) -> DashboardIndex:
             )
         )
     bundle = copy_download("reviewer.zip", "bundle")
+    if any(len(pair.task_ids) != 3 for pair in pairs.values()):
+        raise PackError("Reviewer dashboard requires complete matched triplets.")
     dashboard = DashboardIndex(
         schema_version=SCHEMA_VERSION,
         release_id=index.release_id,
@@ -191,6 +222,7 @@ def write_dashboard_data(reviewer: Path, output: Path) -> DashboardIndex:
         source_revision=index.source_revision,
         qa=qa,
         samples=tuple(samples),
+        pairs=tuple(pairs.values()),
         bundle=bundle,
     )
     files["index.json"] = _json_line(dashboard.model_dump(mode="json"))

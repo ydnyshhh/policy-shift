@@ -10,7 +10,7 @@ export default function Overview() {
   const families = [...new Set(index.samples.map((sample) => sample.family))];
   const tiles = [
     { label: "Reviewer samples", value: String(stats.curated), hint: `of ${stats.generated} generated tasks`, icon: FileText, href: "/samples/", tone: "violet" },
-    { label: "Matched triplets", value: String(stats.pairs), hint: `Across ${stats.families} families`, icon: Layers3, href: "/samples/", tone: "blue" },
+    { label: "Matched triplets", value: String(stats.pairs), hint: `Across ${stats.families} families`, icon: Layers3, href: "/pairs/", tone: "blue" },
     { label: "Automated QA", value: ratio(stats.qaPassed, stats.qaExecuted), hint: `${index.qa.gates.length} gates across the full pack`, icon: CheckCircle2, href: "/qa/", tone: "green" },
     { label: "Full-reward references", value: ratio(stats.fullReward, stats.references), hint: "Score-valid reviewer references", icon: Boxes, href: "/samples/", tone: "amber" },
   ];
@@ -45,6 +45,7 @@ export default function Overview() {
           <div><dt>Human reviews</dt><dd>{ratio(stats.curated - stats.pendingReviews, stats.curated)} completed</dd></div>
           <div><dt>Model episodes</dt><dd><Badge state="not_run" /></dd></div>
         </dl>
+        <div className="card-foot"><Link href="/methodology/" className="text-link">Read methodology</Link></div>
       </Card>
     </div>
     <Card className="qa-preview">

@@ -25,9 +25,12 @@ export default function Downloads() {
     </Card>
     <Card className="download-samples">
       <div className="card-heading"><div><h2>Sample artifacts</h2><p>Task data, projected references, receipts and fixture evidence.</p></div></div>
-      {index.samples.map((sample) => <details key={sample.task_id} className="disclosure download-disclosure">
+      {index.samples.map((sample) => <details id={`downloads-${sample.task_id}`} key={sample.task_id} className="disclosure download-disclosure">
         <summary><strong>{humanize(sample.scenario)}</strong><Badge state={sample.variant} /></summary>
-        <div className="disclosure-content"><p><Link className="text-link" href={`/samples/${sample.task_id}/`}>Open sample</Link></p>
+        <div className="disclosure-content"><p className="evidence-links">
+          <Link className="text-link" href={`/samples/${sample.task_id}/`}>Open sample</Link>
+          <Link className="text-link" href={`/trajectories/${sample.task_id}/`}>Inspect reference trajectory</Link>
+          </p>
           <ul className="file-list">{loadSample(sample).downloads.map((file) => <li key={file.path}><div><DownloadLink data={file}>{file.kind === "fixture" ? `${downloadLabels.fixture} ${file.path.split("/").at(-1)?.replace(".json", "")}` : downloadLabels[file.kind]}</DownloadLink><FileInfo file={file} /></div></li>)}</ul>
         </div>
       </details>)}

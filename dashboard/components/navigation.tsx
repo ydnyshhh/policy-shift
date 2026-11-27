@@ -2,12 +2,14 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Download, FlaskConical, LayoutGrid, ListChecks, PanelTop } from "lucide-react";
+import { BookOpen, Download, FlaskConical, Layers3, LayoutGrid, ListChecks, PanelTop } from "lucide-react";
 
 const links = [
   { href: "/", label: "Overview", icon: LayoutGrid },
   { href: "/samples/", label: "Samples", icon: PanelTop },
+  { href: "/pairs/", label: "Matched triplets", icon: Layers3 },
   { href: "/qa/", label: "QA results", icon: ListChecks },
+  { href: "/methodology/", label: "Methodology", icon: BookOpen },
   { href: "/downloads/", label: "Downloads", icon: Download },
 ] as const;
 

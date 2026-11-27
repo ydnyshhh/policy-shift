@@ -6,7 +6,7 @@ export function ReceiptList({ detail }: { detail: Pick<SampleDetail, "receipts" 
   return <div className="receipt-list">
     {detail.receipts.map((receipt) => {
       const evidence = detail.downloads.find((file) => `raw/${receipt.evidence_path}` === file.path);
-      return <details key={receipt.check_id} className="disclosure">
+      return <details id={`receipt-${receipt.check_id}`} key={receipt.check_id} className="disclosure">
         <summary><span className="mono muted">{receipt.check_id}</span><strong>{gateLabels[receipt.check_id]}</strong><Badge state={receipt.status} /></summary>
         <div className="disclosure-content">
           <p className="muted">Fixture · {humanize(receipt.fixture_id)}</p>

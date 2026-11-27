@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { detailSchema, gates, indexSchema, statuses, variants } from "./schema";
-import type { Counts, DashboardIndex, Download, SampleSummary } from "./schema";
+import { detailSchema, gates, indexSchema, statuses, taskSchema, variants } from "./schema";
+import type { Counts, DashboardIndex, Download, SampleDetail, SampleSummary } from "./schema";
 
 const defaultRoot = path.join(process.cwd(), "public", "data");
 
@@ -31,6 +31,15 @@ export function loadSample(sample: SampleSummary, root = defaultRoot) {
   return detailSchema.parse(JSON.parse(read(root, sample.detail_path).toString("utf8")));
 }
 
+export function verifyPublicData(root = path.dirname(defaultRoot)) {
+  if (!lstatSync(root).isDirectory()) throw new Error("Dashboard public root must be a directory.");
+  const entries = readdirSync(root, { withFileTypes: true });
+  if (entries.length !== 1 || entries[0].name !== "data" || !entries[0].isDirectory()) {
+    throw new Error("Dashboard public directory includes unapproved entries.");
+  }
+  return verifyData(path.join(root, "data"));
+}
+
 function checkDownload(root: string, download: Download, expected: Set<string>) {
   if (expected.has(download.path)) throw new Error(`Duplicate dashboard path: ${download.path}`);
   const raw = read(root, download.path);
@@ -45,6 +54,14 @@ function total(counts: Counts) {
   return statuses.reduce((sum, status) => sum + counts[status], 0);
 }
 
+function fixtureDigest(records: SampleDetail["task"]["records"]) {
+  const normalized = records.map((record) => Object.fromEntries(
+    Object.entries(record).sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, value]) => [key, typeof value === "string" ? value.replace(/\r\n?/g, "\n") : value]),
+  ));
+  return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+}
+
 function inventory(root: string, prefix = ""): string[] {
   return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
     const name = `${prefix}${entry.name}`;
@@ -56,7 +73,7 @@ function inventory(root: string, prefix = ""): string[] {
 
 export function verifyData(root = defaultRoot): DashboardIndex {
   const index = loadIndex(root);
-  const { qa, samples, bundle } = index;
+  const { qa, samples, pairs, bundle } = index;
   if (qa.release_id !== index.release_id || qa.pack_sha256 !== index.pack_sha256 || qa.source_revision !== index.source_revision) {
     throw new Error("Dashboard data does not describe one release.");
   }
@@ -68,7 +85,10 @@ export function verifyData(root = defaultRoot): DashboardIndex {
   }
   const expected = new Set(["index.json"]);
   const observed = Object.fromEntries(gates.map((gate) => [gate, Object.fromEntries(statuses.map((status) => [status, 0]))])) as Record<(typeof gates)[number], Counts>;
-  const pairs = new Map<string, SampleSummary[]>();
+  const pairById = new Map(pairs.map((pair) => [pair.pair_id, pair]));
+  if (pairById.size !== pairs.length || pairs.length * variants.length !== samples.length) {
+    throw new Error("Incomplete matched triplets.");
+  }
   if (bundle.kind !== "bundle" || bundle.path !== "raw/reviewer.zip") throw new Error("Unapproved reviewer bundle.");
   checkDownload(root, bundle, expected);
   for (const sample of samples) {
@@ -77,7 +97,11 @@ export function verifyData(root = defaultRoot): DashboardIndex {
     const detail = loadSample(sample, root);
     const { task, reference, review, receipts, trace, downloads } = detail;
     expected.add(sample.detail_path);
-    pairs.set(sample.pair_id, [...(pairs.get(sample.pair_id) ?? []), sample]);
+    const pair = pairById.get(sample.pair_id);
+    if (!pair || pair.task_ids[sample.variant] !== id || pair.scenario !== sample.scenario ||
+      pair.family !== sample.family || pair.records_sha256 !== fixtureDigest(task.records)) {
+      throw new Error(`Sample disagrees with its matched triplet: ${id}`);
+    }
     if (task.task_id !== id || task.pair_id !== sample.pair_id || task.selection.family !== sample.family ||
       task.selection.scenario !== sample.scenario || task.variant !== sample.variant || task.source_revision !== index.source_revision ||
       reference.task_id !== id || reference.reward !== sample.reference_reward || reference.score_valid !== sample.reference_valid ||
@@ -127,11 +151,17 @@ export function verifyData(root = defaultRoot): DashboardIndex {
       if (snapshot && !isDeepStrictEqual(JSON.parse(raw.toString("utf8")), snapshot)) {
         throw new Error(`Snapshot and raw download disagree: ${download.path}`);
       }
+      if (download.kind === "task" && !isDeepStrictEqual(taskSchema.parse(JSON.parse(raw.toString("utf8"))), task)) {
+        throw new Error(`Task detail and raw download disagree: ${download.path}`);
+      }
     }
   }
-  for (const pair of pairs.values()) {
-    if (pair.length !== variants.length || new Set(pair.map((sample) => sample.variant)).size !== variants.length ||
-      new Set(pair.map((sample) => `${sample.family}/${sample.scenario}`)).size !== 1) throw new Error("Incomplete matched triplet.");
+  const sampleById = new Map(samples.map((sample) => [sample.task_id, sample]));
+  for (const pair of pairs) {
+    if (variants.some((variant) => {
+      const member = sampleById.get(pair.task_ids[variant]);
+      return member?.variant !== variant || member.pair_id !== pair.pair_id;
+    })) throw new Error(`Incomplete matched triplet: ${pair.pair_id}`);
   }
   if (qa.gates.some((gate) => statuses.some((status) => observed[gate.check_id][status] > gate.counts[status]))) {
     throw new Error("Curated QA counts exceed the pack totals.");

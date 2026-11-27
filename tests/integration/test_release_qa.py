@@ -9,7 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from policyshift.cli import app
-from policyshift.core import canonical_json
+from policyshift.core import canonical_json, sha256_json
 from policyshift.dashboard import DashboardIndex, SampleDetail
 from policyshift.dataset import (
     InitialConfig,
@@ -128,11 +128,17 @@ def test_curated_export_is_deterministic_verified_and_pending(artifacts, tmp_pat
     data = DashboardIndex.model_validate_json((dashboard / "index.json").read_bytes())
     assert data.qa.review_status == "review_pending" and data.qa.counts["passed"] == 312
     assert len(data.samples) == 12 and data.generated_at is None
+    pairs = {pair.pair_id: pair for pair in data.pairs}
+    assert len(pairs) == 4
     expected = {"index.json", data.bundle.path}
     for sample in data.samples:
         detail = SampleDetail.model_validate_json((dashboard / sample.detail_path).read_bytes())
         assert detail.reference.trajectory_source == "reference"
         assert detail.review.review_status == "review_pending"
+        pair = pairs[sample.pair_id]
+        assert set(pair.task_ids) == {"control", "restricted", "restored"}
+        assert pair.task_ids[sample.variant] == sample.task_id
+        assert pair.records_sha256 == sha256_json(list(detail.task.records))
         expected.add(sample.detail_path)
         for download in detail.downloads:
             assert sha256((dashboard / download.path).read_bytes()).hexdigest() == download.sha256

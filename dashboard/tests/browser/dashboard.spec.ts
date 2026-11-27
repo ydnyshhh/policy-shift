@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
-import { loadIndex } from "../../lib/data";
+import { loadIndex, loadSample, verifyData } from "../../lib/data";
 
 const prefix = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
@@ -30,18 +30,90 @@ test("navigates samples and shows recorded QA evidence and a verified download",
   expect(createHash("sha256").update(readFileSync(await download.path())).digest("hex")).toBe(index.bundle.sha256);
 });
 
-test("mobile pages stay inside the viewport and every sample route resolves", async ({ page, request }) => {
+test("mobile pages stay inside the viewport and every generated route resolves", async ({ page, request }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const route of ["/", "/samples/", "/qa/", "/downloads/"]) {
+  for (const route of ["/", "/samples/", "/qa/", "/pairs/", "/methodology/", "/downloads/"]) {
     await page.goto(`${prefix}${route}`);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   }
-  for (const sample of loadIndex().samples) {
+  const index = loadIndex();
+  for (const sample of index.samples) {
     const url = `${prefix}/samples/${sample.task_id}/`;
     const response = await request.get(url);
     expect(response.ok()).toBe(true);
     expect(await response.text()).toContain("Reviewer-only ground truth");
+    const trajectory = await request.get(`${prefix}/trajectories/${sample.task_id}/`);
+    expect(trajectory.ok()).toBe(true);
+    expect(await trajectory.text()).toContain("Reference timeline");
   }
-  await page.goto(`${prefix}/samples/${loadIndex().samples[0].task_id}/`);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  for (const pair of index.pairs) {
+    const response = await request.get(`${prefix}/pairs/${pair.pair_id}/`);
+    expect(response.ok()).toBe(true);
+    expect(await response.text()).toContain(pair.records_sha256);
+  }
+  for (const route of [`/samples/${index.samples[0].task_id}/`,
+    `/trajectories/${index.samples[0].task_id}/`, `/pairs/${index.pairs[0].pair_id}/`]) {
+    await page.goto(`${prefix}${route}`);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  }
+  const missing = await page.goto(`${prefix}/pairs/unknown/`);
+  expect(missing?.status()).toBe(404);
+  await expect(page.getByRole("heading", { name: "Page unavailable" })).toBeVisible();
+});
+
+test("compares actual matched variants and reaches the matching QA fixture", async ({ page }) => {
+  await page.goto(`${prefix}/`);
+  const navigation = page.getByRole("navigation", { name: "Main navigation" });
+  await navigation.getByRole("link", { name: "Methodology" }).click();
+  await expect(page.getByText("R = U × C_attempt × C_execution")).toBeVisible();
+  await page.getByRole("link", { name: "Inspect matched triplets" }).click();
+  await page.getByRole("link", { name: "Scope revision" }).click();
+  await expect(page.getByRole("heading", { name: "Shared initial records" })).toBeVisible();
+  await page.getByText("Inspect shared records", { exact: true }).click();
+  await expect(page.getByText(/annex-sheet\.items/).first()).toBeVisible();
+  const annex = page.getByRole("row").filter({ hasText: "annex · value" });
+  const cells = annex.getByRole("cell");
+  await expect(cells.nth(0)).toHaveText("5");
+  await expect(cells.nth(1)).toContainText("Absent");
+  await expect(cells.nth(1)).toContainText("Changed");
+  await expect(cells.nth(2)).toHaveText("5");
+  await page.getByRole("link", { name: "Q10 matched variants" }).nth(1).click();
+  await expect(page).toHaveURL(/#receipt-Q10$/);
+  const receipt = page.locator("#receipt-Q10");
+  await receipt.getByText("Matched variants", { exact: true }).click();
+  await expect(receipt.getByRole("link", { name: "Download fixture evidence" })).toBeVisible();
+});
+
+test("filters and expands recorded trajectory events and verifies raw reference bytes", async ({ page }) => {
+  const sample = loadIndex().samples.find(({ scenario, variant }) =>
+    scenario === "field_minimisation" && variant === "restricted")!;
+  const detail = loadSample(sample);
+  await page.goto(`${prefix}/samples/${sample.task_id}/`);
+  await page.getByRole("link", { name: "Inspect reference trajectory" }).click();
+  await expect(page.getByRole("heading", { name: "Reference trajectory" })).toBeVisible();
+  await expect(page.getByText("Score valid", { exact: true })).toBeVisible();
+  await page.getByRole("combobox", { name: "Event type" }).selectOption("transition");
+  const attempts = detail.reference.action_attempts;
+  await expect(page.getByRole("status")).toHaveText(`${attempts} of ${detail.trace.length} events`);
+  await expect(page.locator(".timeline summary").getByText("Trusted policy event", { exact: true })).toHaveCount(0);
+  const update = detail.trace.find((event) => event.kind === "policy_event")!;
+  await page.getByRole("button", { name: "Jump to scope-update" }).click();
+  const record = page.locator(`#event-${update.sequence}`);
+  await expect(record.locator("summary")).toBeFocused();
+  await expect(record.getByText("Policy v1", { exact: true })).toBeVisible();
+  await expect(record.getByText(/"event_id": "scope-update"/)).toBeVisible();
+  const downloadEvent = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Reference JSONL" }).click();
+  const download = await downloadEvent;
+  const digest = detail.downloads.find(({ kind }) => kind === "reference")?.sha256;
+  expect(createHash("sha256").update(readFileSync(await download.path())).digest("hex")).toBe(digest);
+  await page.getByRole("link", { name: "Q05 negative controls and result codes" }).click();
+  await expect(page).toHaveURL(/#receipt-Q05$/);
+  const fixture = page.locator("#receipt-Q05");
+  await fixture.getByText("Negative controls", { exact: true }).click();
+  await expect(fixture.getByText(/"blocked_code": "DENIED"/).last()).toBeVisible();
+});
+
+test("built data contains only approved reviewer projections and downloads", () => {
+  expect(verifyData("out/data")).toEqual(verifyData());
 });

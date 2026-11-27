@@ -172,6 +172,30 @@ dd { margin: 0; font-weight: 620; }
 .file-info > div { min-width: 0; }
 .file-info dt { font-size: .8rem; }
 .file-list li { border-top: 1px solid var(--border); padding: .6rem 0 0; }
+.evidence-links { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .85rem; }
+.sample-evidence-links { margin: 0 0 1.1rem; }
+.pair-list, .timeline { list-style: none; margin: 0; padding: 0; }
+.pair-list li { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .6rem; padding: .85rem 1.25rem; }
+.pair-list li + li { border-top: 1px solid var(--border); }
+.pair-list p { margin: .18rem 0 0; font-size: .86rem; }
+.comparison-card, .trajectory-timeline { margin-top: 1rem; }
+.comparison-table { min-width: 49rem; table-layout: fixed; }
+.comparison-table th, .comparison-table td { vertical-align: top; overflow-wrap: anywhere; }
+.comparison-table th { font-weight: 650; }
+.comparison-section th { color: var(--brand); background: var(--brand-wash); }
+.comparison-links, .trajectory-evidence { display: grid; justify-items: start; gap: .45rem; }
+.changed-field { background: #fffaef; }
+.field-change { display: block; color: var(--amber); font-size: .75rem; font-weight: 700; margin-bottom: .15rem; }
+.timeline-tick { min-width: 7.4rem; color: var(--brand); }
+.timeline-toolbar { border-top: 1px solid var(--border); }
+.trajectory-timeline .filter { min-width: min(100%, 13rem); }
+.timeline .disclosure { scroll-margin: 1rem; }
+.timeline .disclosure[open] { background: #fcfbff; }
+.score-warning { margin: 0 0 .65rem; }
+.methodology-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.methodology-grid .card-body > p { margin: 0 0 .85rem; line-height: 1.58; }
+.methodology-terms { margin: 0 0 .85rem; display: grid; gap: .5rem; font-size: .9rem; }
+.methodology-terms > div { border-top: 1px solid var(--border); padding-top: .45rem; }
 
 @media (max-width: 1100px) {
   .shell { grid-template-columns: 12.3rem minmax(0,1fr); }
@@ -196,7 +220,7 @@ dd { margin: 0; font-weight: 620; }
   .metric-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: .65rem; }
   .metric { padding: .8rem; }
   .card-heading, .card-body, .card-foot { padding-inline: .9rem; }
-  .detail-grid, .ground-grid { grid-template-columns: minmax(0,1fr); }
+  .detail-grid, .ground-grid, .methodology-grid { grid-template-columns: minmax(0,1fr); }
   .filter-grid { padding-inline: .9rem; }
   .search-filter { grid-column: 1/-1; }
   .gate-preview-grid { grid-template-columns: minmax(0,1fr); padding-inline: .9rem; }

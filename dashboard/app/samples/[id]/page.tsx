@@ -32,6 +32,11 @@ export default async function SamplePage({ params }: { params: Promise<{ id: str
       {rawTask && <DownloadLink data={rawTask} primary />}
     </PageTitle>
     <div className="sample-meta"><Badge state={sample.variant} /><Badge state={review.review_status} /><code className="mono hash">{id}</code></div>
+    <div className="evidence-links sample-evidence-links">
+      <Link className="text-link" href={`/pairs/${sample.pair_id}/`}>Compare matched variants</Link>
+      <Link className="text-link" href={`/trajectories/${id}/`}>Inspect reference trajectory</Link>
+      <Link className="text-link" href={`/downloads/#downloads-${id}`}>Browse sample downloads</Link>
+    </div>
     <div className="detail-grid">
       <Card>
         <div className="card-heading"><div><h2>Agent-visible instruction</h2><p>The instruction supplied at the start of the episode.</p></div></div>
