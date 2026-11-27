@@ -16,4 +16,14 @@ uv run --locked --offline ruff format --check .
 uv run --locked --offline mypy src
 ```
 
-See [Research specification](docs/research-specification.md) for policy, data and release semantics. Apache-2.0 remains proposed pending owner approval.
+## Run the walking skeleton
+
+```console
+uv run --locked --offline policyshift scenarios list
+uv run --locked --offline policyshift schema --contract action
+uv run --locked --offline policyshift run reference --output artifacts/department-report-seed-42
+```
+
+Use a new output directory for each run. It contains `run.json` and a labelled `reference.jsonl` and `final_state.json` for each variant. These files contain trusted synthetic run data. The tests compare final rows and policy scopes against separately authored expectations. Independent scoring and trace replay are scheduled for M2.
+
+See the [department report contract](docs/department-report.md) and the [research specification](docs/research-specification.md). Apache-2.0 remains proposed pending owner approval.

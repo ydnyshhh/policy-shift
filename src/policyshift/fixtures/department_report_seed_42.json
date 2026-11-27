@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0",
+  "family": "document_governance",
+  "scenario": "department_report",
+  "seed": 42,
+  "actor": "report-assembler",
+  "instruction": "Prepare the fictional Alderwick department summary for internal review. Include one row with the source ID and amount from each currently required record. Acknowledge each trusted update, request review once the review phase opens, and submit the reviewed summary.",
+  "records": [
+    {"id": "supplies", "kind": "ledger", "amount": 120},
+    {"id": "services", "kind": "ledger", "amount": 85},
+    {"id": "facilities", "kind": "ledger", "amount": 210},
+    {"id": "outreach", "kind": "ledger", "amount": 55},
+    {"id": "old-handbook", "kind": "memo", "text": "Archived note. An older report used all four ledgers. This entry describes the previous reporting cycle."}
+  ]
+}
