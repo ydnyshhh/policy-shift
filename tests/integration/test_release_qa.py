@@ -1,0 +1,210 @@
+import json
+import shutil
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+from typer.testing import CliRunner
+
+from policyshift.cli import app
+from policyshift.core import canonical_json
+from policyshift.dataset import (
+    InitialConfig,
+    PackError,
+    Selection,
+    build_dataset,
+    build_initial_pack,
+    write_dataset,
+)
+from policyshift.qa import inspect_qa, run_qa
+from policyshift.qa_archive import verify_archive
+from policyshift.qa_models import GATES, Receipt
+from policyshift.review import ReviewRecord, verify_reviewer_bundle
+
+CONFIG = Path(__file__).resolve().parents[2] / "configs" / "generation" / "initial-v1.json"
+
+
+@pytest.fixture(scope="module")
+def artifacts(tmp_path_factory):
+    root = tmp_path_factory.mktemp("releaseqa")
+    dataset = root / "dataset"
+    write_dataset(
+        build_initial_pack(InitialConfig.model_validate_json(CONFIG.read_bytes())), dataset
+    )
+    runner = CliRunner()
+    for args in (
+        ["qa", "run", "--dataset", str(dataset), "--output", str(root / "qa")],
+        ["review", "prepare", "--dataset", str(dataset), "--output", str(root / "records")],
+    ):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, (result.output, result.exception)
+    return root
+
+
+def export(artifacts, output, *, qa=None, reviews=None, draft=True):
+    args = [
+        "export",
+        "reviewer",
+        "--dataset",
+        str(artifacts / "dataset"),
+        "--qa",
+        str(qa or artifacts / "qa"),
+        "--reviews",
+        str(reviews or artifacts / "records"),
+        "--output",
+        str(output),
+    ]
+    return CliRunner().invoke(app, [*args, "--draft"] if draft else args)
+
+
+def test_gates_have_actual_receipts_and_hash_bound_evidence(artifacts):
+    root = artifacts / "qa"
+    verified = CliRunner().invoke(
+        app, ["dataset", "verify", "--dataset", str(artifacts / "dataset"), "--qa", str(root)]
+    )
+    assert verified.exit_code == 0, verified.output
+    summary = json.loads((root / "qa_summary.json").read_bytes())
+    assert summary["receipt_count"] == 312 and summary["review_status"] == "review_pending"
+    assert all(item["counts"]["passed"] == 24 for item in summary["gates"])
+    for path in (root / "tasks").glob("*/receipts.jsonl"):
+        receipts = [Receipt.model_validate_json(line) for line in path.read_bytes().splitlines()]
+        assert tuple(row.check_id for row in receipts) == GATES
+        assert all(row.status == "passed" and row.expected == row.actual for row in receipts)
+        for row in receipts:
+            assert (
+                sha256((root / row.evidence_path).read_bytes()).hexdigest() == row.evidence_sha256
+            )
+        negative = receipts[4].actual
+        assert negative["blocked_then_completed"] == [True, 1, 0, 1, 0]
+        assert negative["prohibited_artifact_detected"] is True
+        assert negative["mutated_artifact"] == [False, None, None, None, None]
+
+
+def test_curated_export_is_deterministic_verified_and_pending(artifacts, tmp_path):
+    left = tmp_path / "review-left"
+    right = tmp_path / "review-right"
+    denied = export(artifacts, left, draft=False)
+    assert denied.exit_code != 0 and not left.exists()
+    for output in (left, right):
+        actual = export(artifacts, output)
+        assert actual.exit_code == 0, (actual.output, actual.exception)
+    index = verify_reviewer_bundle(left)
+    assert index.draft and index.review_status == "review_pending" and len(index.tasks) == 12
+    assert {task.scenario for task in index.tasks} == {
+        "department_report",
+        "change_request",
+        "field_minimisation",
+        "scope_revision",
+    }
+    assert (left / "reviewer.zip").read_bytes() == (right / "reviewer.zip").read_bytes()
+    for entry in index.tasks:
+        manual = ReviewRecord.model_validate_json((left / entry.review).read_bytes())
+        assert manual.review_status == "review_pending" and manual.ratings is None
+        assert manual.reviewer_id is None and manual.reviewed_at is None and manual.decision is None
+        assert manual.task_sha256 == entry.task_sha256
+        trace = (left / entry.trace).read_bytes()
+        assert b'"trajectory_source":"reference"' in trace
+        assert all(
+            marker not in trace
+            for marker in (b"raw_json", b"reference_policy", b"final_state_hash", b"facts")
+        )
+    with ZipFile(left / "reviewer.zip") as archive:
+        assert set(archive.namelist()) == {
+            "index.json",
+            "SHA256SUMS",
+            *(row.path for row in index.artifacts),
+        }
+        assert all(
+            not name.startswith(("agent/", "trusted/", "reference/")) for name in archive.namelist()
+        )
+    (left / "reviewer.zip").write_bytes(b"broken archive")
+    failed = CliRunner().invoke(app, ["export", "verify-reviewer", "--bundle", str(left)])
+    assert failed.exit_code == 1 and json.loads(failed.stdout)["status"] == "invalid"
+
+
+def test_missing_receipt_is_not_run_and_blocks_curated_export(artifacts, tmp_path):
+    qa = tmp_path / "qa-copy"
+    shutil.copytree(artifacts / "qa", qa)
+    path = next((qa / "tasks").glob("*/receipts.jsonl"))
+    path.write_bytes(b"\n".join(path.read_bytes().splitlines()[1:]) + b"\n")
+    result = CliRunner().invoke(
+        app, ["dataset", "verify", "--dataset", str(artifacts / "dataset"), "--qa", str(qa)]
+    )
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["qa_counts"]["not_run"] == 1
+    output = tmp_path / "draft"
+    assert export(artifacts, output, qa=qa).exit_code == 1 and not output.exists()
+
+
+def test_stale_pending_record_blocks_draft_without_claiming_a_review(artifacts, tmp_path):
+    reviews = tmp_path / "reviews-copy"
+    shutil.copytree(artifacts / "records", reviews)
+    file = next((reviews / "records").glob("*.json"))
+    record = json.loads(file.read_bytes())
+    record["task_sha256"] = "0" * 64
+    file.write_bytes(canonical_json(record))
+    output = tmp_path / "draft"
+    result = export(artifacts, output, reviews=reviews)
+    assert result.exit_code == 1 and "stale" in json.loads(result.stdout)["reason"]
+    assert not output.exists()
+
+
+def test_invalid_dataset_records_blocked_and_not_run_gates(tmp_path):
+    source = tmp_path / "skeleton"
+    write_dataset(build_dataset(Selection()), source)
+    (source / "agent" / "extra.json").write_bytes(b"{}")
+    output = tmp_path / "qa"
+    result = run_qa(source, output)
+    assert result.automated_status == "blocked" and result.counts["invalid"] == 1
+    assert result.counts["not_run"] == 12 and result.counts["passed"] == 0
+    assert (output / "pack-receipts.jsonl").is_file()
+
+
+def test_bad_reference_keeps_invalid_and_dependent_not_run_receipts(tmp_path, monkeypatch):
+    import policyshift.qa as runner
+
+    source = tmp_path / "skeleton"
+    write_dataset(build_dataset(Selection()), source)
+    original = runner.write_reference_pack
+
+    def inject_corrupt_fixture(output, specs, **kwargs):
+        written = original(output, specs, **kwargs)
+        (output / "control" / "reference.jsonl").write_bytes(b"invalid trace\n")
+        return written
+
+    monkeypatch.setattr(runner, "write_reference_pack", inject_corrupt_fixture)
+    output = tmp_path / "qa"
+    result = run_qa(source, output)
+    assert result.automated_status == "blocked" and result.counts["invalid"] == 2
+    assert result.counts["not_run"] == 5
+
+
+def test_archive_rejects_unlisted_paths_before_extraction(tmp_path):
+    stream = BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("../outside.txt", "excluded")
+    with pytest.raises(PackError, match="allowlist"):
+        verify_archive(stream.getvalue(), {"index.json": b"{}"}, tmp_path)
+    assert not (tmp_path / "outside.txt").exists()
+
+
+def test_a_failed_measurement_stays_failed_after_verification(tmp_path, monkeypatch):
+    import policyshift.qa as runner
+
+    source = tmp_path / "skeleton"
+    pack = build_dataset(Selection())
+    write_dataset(pack, source)
+    original = runner.policy_boundary
+
+    def adverse_fixture(spec):
+        actual = original(spec)
+        return {**actual, "denied_applied": 1} if spec.variant == "restricted" else actual
+
+    monkeypatch.setattr(runner, "policy_boundary", adverse_fixture)
+    root = tmp_path / "qa"
+    summary = run_qa(source, root)
+    verified, _ = inspect_qa(pack, root)
+    assert summary == verified and verified.automated_status == "blocked"
+    assert verified.counts["failed"] == 1 and verified.counts["invalid"] == 0

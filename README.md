@@ -58,4 +58,16 @@ uv run --locked --offline policyshift run evaluate --dataset artifacts/initial-v
 
 The initial configuration selects eight scenarios, one authored seed per scenario and three matched variants per seed. Full-pack reference and score directories group episodes by scenario and variant. The [initial workflow contracts](docs/initial-workflows.md) describe the finite actions, policy changes and evaluation boundaries.
 
+## Qualify the draft and prepare a reviewer bundle
+
+```console
+uv run --locked --offline policyshift qa run --dataset artifacts/initial-v1 --output artifacts/initial-qa
+uv run --locked --offline policyshift dataset verify --dataset artifacts/initial-v1 --qa artifacts/initial-qa
+uv run --locked --offline policyshift review prepare --dataset artifacts/initial-v1 --output artifacts/pending-reviews
+uv run --locked --offline policyshift export reviewer --draft --dataset artifacts/initial-v1 --qa artifacts/initial-qa --reviews artifacts/pending-reviews --output artifacts/curated-reviewer
+uv run --locked --offline policyshift export verify-reviewer --bundle artifacts/curated-reviewer
+```
+
+The curated draft requires all automated gates to pass and carries 12 pending Q14 records. Its directory and ZIP contain the selected synthetic task views, receipts, verifier evidence, and recorded reference projections. Keep the bundle local until sharing is approved. [QA and review methodology](docs/quality-assurance.md)
+
 See the [department report contract](docs/department-report.md) and the [research specification](docs/research-specification.md). Apache-2.0 remains proposed pending owner approval.

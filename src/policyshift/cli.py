@@ -28,8 +28,18 @@ from policyshift.dataset import (
 from policyshift.department_report import EnvironmentSpec, compile_triplet
 from policyshift.evaluation import EvaluationResult, evaluate_saved_reference
 from policyshift.generation import SCENARIOS
+from policyshift.qa import inspect_qa, run_qa
+from policyshift.qa_models import QASummary, Receipt
 from policyshift.reference import write_reference_pack, write_reference_triplet
 from policyshift.replay import ReplayError, load_episode_spec
+from policyshift.review import (
+    ReviewerIndex,
+    ReviewRecord,
+    load_selection,
+    prepare_reviews,
+    verify_reviewer_bundle,
+    write_reviewer_bundle,
+)
 from policyshift.runtime import Observation, TraceRecord
 from policyshift.workflow import WORKFLOW_ACTION_SCHEMA, TaskSpec
 from policyshift.workflow_oracle import evaluate_saved_workflow
@@ -39,10 +49,14 @@ run = typer.Typer(help="Execute local episodes.")
 scenarios = typer.Typer(help="Inspect scenario templates.")
 dataset = typer.Typer(help="Verify local dataset packs.")
 export = typer.Typer(help="Export explicitly selected views.")
+qa = typer.Typer(help="Execute offline release-quality checks.")
+review = typer.Typer(help="Prepare pending manual-review records.")
 app.add_typer(run, name="run")
 app.add_typer(scenarios, name="scenarios")
 app.add_typer(dataset, name="dataset")
 app.add_typer(export, name="export")
+app.add_typer(qa, name="qa")
+app.add_typer(review, name="review")
 
 
 def _echo_json(value: object) -> None:
@@ -84,6 +98,10 @@ def schema(contract: str = "record") -> None:
         "workflow-action": WORKFLOW_ACTION_SCHEMA.json_schema,
         "task": TaskManifest.model_json_schema,
         "pair": PairManifest.model_json_schema,
+        "qa-receipt": Receipt.model_json_schema,
+        "qa-summary": QASummary.model_json_schema,
+        "review-record": ReviewRecord.model_json_schema,
+        "reviewer-index": ReviewerIndex.model_json_schema,
     }
     if contract not in contracts:
         raise typer.BadParameter(f"Choose one of {', '.join(contracts)}.")
@@ -128,24 +146,33 @@ def generate(
 
 
 @dataset.command("verify")
-def verify(dataset: Annotated[Path, typer.Option(help="Dataset directory to verify.")]) -> None:
+def verify(
+    dataset: Annotated[Path, typer.Option(help="Dataset directory to verify.")],
+    qa: Annotated[Path | None, typer.Option(help="Verify QA receipts for this dataset.")] = None,
+) -> None:
     """Verify pack identity, canonical content, checksums and separated views."""
     try:
         pack = verify_dataset(dataset)
+        summary = inspect_qa(pack, qa)[0] if qa is not None else None
     except PackError as exc:
         _echo_json({"status": "invalid", "reason": str(exc)})
         raise typer.Exit(code=1) from exc
     _echo_json(
         {
-            "status": "verified",
+            "status": "blocked"
+            if summary and summary.automated_status == "blocked"
+            else "verified",
             "release_id": pack.manifest.release_id,
             "task_count": pack.manifest.task_count,
             "pair_count": pack.manifest.pair_count,
             "manifest_sha256": pack.manifest_sha256,
-            "qa_state": pack.manifest.qa_state,
+            "qa_state": summary.automated_status if summary else pack.manifest.qa_state,
+            **({"qa_counts": summary.counts} if summary else {}),
             "review_status": pack.manifest.review_status,
         }
     )
+    if summary and summary.automated_status == "blocked":
+        raise typer.Exit(code=1)
 
 
 @dataset.command("build")
@@ -189,6 +216,11 @@ def reviewer(
     dataset: Annotated[Path, typer.Option(help="Verified local dataset directory.")],
     output: Annotated[Path, typer.Option(help="New directory for the selected reviewer files.")],
     draft: Annotated[bool, typer.Option(help="Export the review-pending draft.")] = False,
+    qa: Annotated[Path | None, typer.Option(help="QA evidence for a curated draft.")] = None,
+    reviews: Annotated[Path | None, typer.Option(help="Pending review records.")] = None,
+    selection: Annotated[
+        Path | None, typer.Option(help="Optional versioned triplet selection.")
+    ] = None,
 ) -> None:
     """Write the allowlisted reviewer draft to a separate local directory."""
     if not draft:
@@ -196,16 +228,93 @@ def reviewer(
     try:
         _require_separate_output(dataset, output)
         pack = verify_dataset(dataset)
-        write_draft_reviewer(pack, output)
-    except (PackError, OSError) as exc:
+        if qa is None and reviews is None and selection is None:
+            write_draft_reviewer(pack, output)
+            task_count = pack.manifest.task_count
+            qa_state = "not_run"
+        elif qa is None or reviews is None:
+            raise PackError("Curated draft export requires QA evidence and pending review records.")
+        else:
+            _require_separate_output(qa, output)
+            _require_separate_output(reviews, output)
+            index = write_reviewer_bundle(pack, qa, reviews, load_selection(selection), output)
+            task_count = len(index.tasks)
+            qa_state = index.automated_status
+    except (ValueError, OSError) as exc:
         _echo_json({"status": "invalid", "reason": str(exc)})
         raise typer.Exit(code=1) from exc
     _echo_json(
         {
             "status": "draft",
             "release_id": pack.manifest.release_id,
-            "task_count": pack.manifest.task_count,
+            "task_count": task_count,
+            "qa_state": qa_state,
             "review_status": pack.manifest.review_status,
+        }
+    )
+
+
+@export.command("verify-reviewer")
+def verify_reviewer(
+    bundle: Annotated[Path, typer.Option(help="Reviewer directory and archive to verify.")],
+) -> None:
+    """Verify reviewer paths, checksums and the actual unpacked archive."""
+    try:
+        index = verify_reviewer_bundle(bundle)
+    except (ValueError, OSError) as exc:
+        _echo_json({"status": "invalid", "reason": str(exc)})
+        raise typer.Exit(code=1) from exc
+    _echo_json(
+        {
+            "status": "verified",
+            "draft": True,
+            "task_count": len(index.tasks),
+            "review_status": index.review_status,
+            "pack_sha256": index.pack_sha256,
+        }
+    )
+
+
+@qa.command("run")
+def qualify(
+    dataset: Annotated[Path, typer.Option(help="Dataset to qualify.")],
+    output: Annotated[
+        Path, typer.Option(help="New directory for receipts and reference evidence.")
+    ],
+) -> None:
+    """Record actual outcomes for automated gates Q01 through Q13."""
+    try:
+        _require_separate_output(dataset, output)
+        result = run_qa(dataset, output)
+    except (ValueError, OSError) as exc:
+        _echo_json({"status": "invalid", "reason": str(exc)})
+        raise typer.Exit(code=1) from exc
+    _echo_json(result.model_dump(mode="json"))
+    if result.automated_status == "blocked":
+        raise typer.Exit(code=1)
+
+
+@review.command("prepare")
+def prepare(
+    dataset: Annotated[Path, typer.Option(help="Verified dataset directory.")],
+    output: Annotated[Path, typer.Option(help="New directory for pending review records.")],
+    selection: Annotated[
+        Path | None, typer.Option(help="Optional versioned triplet selection.")
+    ] = None,
+) -> None:
+    """Prepare the rubric and twelve review-pending records."""
+    try:
+        _require_separate_output(dataset, output)
+        pack = verify_dataset(dataset)
+        count = prepare_reviews(pack, load_selection(selection), output)
+    except (ValueError, OSError) as exc:
+        _echo_json({"status": "invalid", "reason": str(exc)})
+        raise typer.Exit(code=1) from exc
+    _echo_json(
+        {
+            "task_count": count,
+            "review_status": "review_pending",
+            "pack_sha256": pack.manifest_sha256,
         }
     )
 

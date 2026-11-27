@@ -36,6 +36,20 @@ jobs:
       - run: >-
           uv run --locked --offline policyshift run evaluate --dataset artifacts/ci-m4-dataset
           --run artifacts/ci-m4-reference --output artifacts/ci-m4-evaluation
+      - run: >-
+          uv run --locked --offline policyshift qa run
+          --dataset artifacts/ci-m4-dataset --output artifacts/ci-m5-qa
+      - run: >-
+          uv run --locked --offline policyshift dataset verify
+          --dataset artifacts/ci-m4-dataset --qa artifacts/ci-m5-qa
+      - run: >-
+          uv run --locked --offline policyshift review prepare
+          --dataset artifacts/ci-m4-dataset --output artifacts/ci-m5-reviews
+      - run: >-
+          uv run --locked --offline policyshift export reviewer --draft
+          --dataset artifacts/ci-m4-dataset --qa artifacts/ci-m5-qa --reviews artifacts/ci-m5-reviews
+          --output artifacts/ci-m5-draft
+      - run: uv run --locked --offline policyshift export verify-reviewer --bundle artifacts/ci-m5-draft
       - uses: actions/upload-artifact@v4
         if: always()
         with:
