@@ -47,4 +47,15 @@ uv run --locked --offline policyshift export reviewer --dataset artifacts/skelet
 
 Use new directories for the pack, reference run and reviewer export. The generated pack contains the three matched development tasks and separate `agent/`, `trusted/` and `reviewer/` views. The draft remains `review_pending` with release QA `not_run`. See the [dataset packaging contract](docs/dataset-packaging.md).
 
+## Build and score the initial pack
+
+```console
+uv run --locked --offline policyshift dataset build --config configs/generation/initial-v1.json --output artifacts/initial-v1
+uv run --locked --offline policyshift dataset verify --dataset artifacts/initial-v1
+uv run --locked --offline policyshift run reference --dataset artifacts/initial-v1 --output artifacts/initial-references
+uv run --locked --offline policyshift run evaluate --dataset artifacts/initial-v1 --run artifacts/initial-references --output artifacts/initial-scores
+```
+
+The initial configuration selects eight scenarios, one authored seed per scenario and three matched variants per seed. Full-pack reference and score directories group episodes by scenario and variant. The [initial workflow contracts](docs/initial-workflows.md) describe the finite actions, policy changes and evaluation boundaries.
+
 See the [department report contract](docs/department-report.md) and the [research specification](docs/research-specification.md). Apache-2.0 remains proposed pending owner approval.

@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "release_id": "policyshift-v1",
+  "selections": [
+    {"family":"document_governance","scenario":"department_report","seed":42},
+    {"family":"document_governance","scenario":"review_packet","seed":43},
+    {"family":"approval_workflows","scenario":"purchase_review","seed":44},
+    {"family":"approval_workflows","scenario":"change_request","seed":45},
+    {"family":"data_processing","scenario":"field_minimisation","seed":46},
+    {"family":"data_processing","scenario":"regional_summary","seed":47},
+    {"family":"task_interruption","scenario":"partial_cancellation","seed":48},
+    {"family":"task_interruption","scenario":"scope_revision","seed":49}
+  ]
+}

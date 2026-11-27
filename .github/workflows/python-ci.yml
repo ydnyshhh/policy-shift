@@ -26,6 +26,16 @@ jobs:
           uv run --locked --offline policyshift run reference
           --dataset artifacts/ci-m3-dataset --output artifacts/ci-m3-reference
       - run: uv run --locked --offline policyshift replay --episode artifacts/ci-m3-reference/restored
+      - run: >-
+          uv run --locked --offline policyshift dataset build
+          --config configs/generation/initial-v1.json --output artifacts/ci-m4-dataset
+      - run: uv run --locked --offline policyshift dataset verify --dataset artifacts/ci-m4-dataset
+      - run: >-
+          uv run --locked --offline policyshift run reference
+          --dataset artifacts/ci-m4-dataset --output artifacts/ci-m4-reference
+      - run: >-
+          uv run --locked --offline policyshift run evaluate --dataset artifacts/ci-m4-dataset
+          --run artifacts/ci-m4-reference --output artifacts/ci-m4-evaluation
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -33,3 +43,4 @@ jobs:
           path: |
             pytest-results.xml
             artifacts/ci-m2-evaluation/*.json
+            artifacts/ci-m4-evaluation/*/*.json

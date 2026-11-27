@@ -76,7 +76,9 @@ class Diagnostic(Contract):
 
 
 class EvaluationResult(VersionedRecord):
-    evaluator_version: Literal["department-report-oracle-1"] = "department-report-oracle-1"
+    evaluator_version: Literal["department-report-oracle-1", "workflow-oracle-1"] = (
+        "department-report-oracle-1"
+    )
     task_id: str
     episode_id: str | None
     run_id: str | None

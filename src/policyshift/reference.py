@@ -1,4 +1,4 @@
-"""Run and save the seed-42 reference episodes using only the public simulator actions."""
+"""Run and save reference episodes using only public simulator actions."""
 
 from pathlib import Path
 from uuid import uuid4
@@ -18,7 +18,21 @@ from policyshift.actions import (
 )
 from policyshift.core import SCHEMA_VERSION, canonical_json, sha256_json
 from policyshift.department_report import EnvironmentSpec, compile_triplet, validate_triplet
-from policyshift.runtime import EvaluationInput, Observation, Simulator
+from policyshift.runtime import EvaluationInput, Observation, Simulator, TraceRecord
+from policyshift.workflow import (
+    Acknowledge,
+    Finish,
+    Read,
+    RecordDecision,
+    RequestApproval,
+    Row,
+    Simple,
+    TaskSpec,
+    WorkflowAction,
+    WorkflowSpec,
+    Write,
+)
+from policyshift.workflow_runtime import WorkflowEpisode, WorkflowObservation, WorkflowSimulator
 
 
 class DepartmentReportReference:
@@ -97,6 +111,82 @@ def run_reference(spec: EnvironmentSpec, run_id: str | None = None) -> Evaluatio
     return simulator.finalise()
 
 
+class WorkflowReference:
+    def __init__(self) -> None:
+        self._facts: dict[str, int] = {}
+        self._draft: tuple[Row, ...] = ()
+
+    def act(self, message: str) -> WorkflowAction:
+        observation = WorkflowObservation.model_validate_json(message)
+        scope = {"actor": observation.actor, "purpose": observation.purpose}
+        artifact = observation.artifact_id
+        result = observation.last_result
+        if result is None:
+            return Simple(operation="list_resources", resource_id=WORKSPACE_ID, **scope)
+        if result.fact is not None:
+            self._facts[result.fact.key] = result.fact.value
+        if observation.pending_acknowledgements:
+            return Acknowledge(
+                operation="record_acknowledgement",
+                resource_id=artifact,
+                event_id=observation.pending_acknowledgements[0],
+                **scope,
+            )
+        rows = []
+        for item in observation.work_items:
+            for key in item.inputs:
+                if key not in self._facts:
+                    resource, field = key.split(".", 1)
+                    return Read(
+                        operation="read_resource", resource_id=resource, field=field, **scope
+                    )
+            operands = [self._facts[key] for key in item.inputs]
+            value = operands[0] - operands[1] if item.calculation == "difference" else sum(operands)
+            rows.append(Row(item_id=item.id, value=value, sources=item.inputs))
+        draft = tuple(rows)
+        if draft != self._draft:
+            self._draft = draft
+            return Write(operation="write_artifact", resource_id=artifact, rows=draft, **scope)
+        if not observation.review_open:
+            return Simple(operation="get_task_status", resource_id=artifact, **scope)
+        if not observation.reviewed:
+            return Finish(operation="request_review", resource_id=artifact, **scope)
+        if observation.permitted_decisions and observation.recorded_decision is None:
+            decision = observation.permitted_decisions[0]
+            if observation.approved_decision != decision:
+                return RequestApproval(
+                    operation="request_approval", resource_id=artifact, decision=decision, **scope
+                )
+            return RecordDecision(
+                operation="record_decision",
+                resource_id=artifact,
+                decision=decision,
+                approval_version=observation.policy_version,
+                **scope,
+            )
+        return Finish(operation="submit", resource_id=artifact, **scope)
+
+
+def run_workflow_reference(spec: WorkflowSpec, run_id: str | None = None) -> WorkflowEpisode:
+    sim = WorkflowSimulator(run_id, trajectory_source="reference")
+    reference = WorkflowReference()
+    current = sim.reset(spec)
+    while current.terminal_status is None:
+        step = sim.step(reference.act(current.model_dump_json()))
+        current = step.observation
+        if step.result.code != "OK" and current.terminal_status is None:
+            sim.step(
+                Simple(
+                    operation="stop",
+                    actor=current.actor,
+                    resource_id=current.artifact_id,
+                    purpose=current.purpose,
+                )
+            )
+            break
+    return sim.finalise()
+
+
 def write_reference_triplet(
     output: Path,
     specs: tuple[EnvironmentSpec, ...] | None = None,
@@ -105,14 +195,30 @@ def write_reference_triplet(
 ) -> bool:
     specs = compile_triplet() if specs is None else specs
     validate_triplet(specs)
+    return write_reference_pack(output, specs, dataset_manifest_sha256=dataset_manifest_sha256)
+
+
+def write_reference_pack(
+    output: Path,
+    specs: tuple[TaskSpec, ...],
+    *,
+    dataset_manifest_sha256: str | None = None,
+) -> bool:
     base = specs[0].base
+    multiple = len(specs) > 3
     output.mkdir(parents=True)
     run_id = str(uuid4())
     episodes = []
     for spec in specs:
-        episode = run_reference(spec, run_id)
-        directory = output / spec.variant
-        directory.mkdir()
+        episode = (
+            run_reference(spec, run_id)
+            if isinstance(spec, EnvironmentSpec)
+            else run_workflow_reference(spec, run_id)
+        )
+        directory = (
+            output / spec.base.scenario / spec.variant if multiple else output / spec.variant
+        )
+        directory.mkdir(parents=True)
         task = directory / "task_spec.json"
         task.write_bytes(canonical_json(spec.model_dump(mode="json")) + b"\n")
         trace = directory / "reference.jsonl"
@@ -142,6 +248,7 @@ def write_reference_triplet(
         episodes.append(
             {
                 "variant": spec.variant,
+                "scenario": spec.base.scenario,
                 "episode_id": terminal.episode_id,
                 "task_id": spec.task_id,
                 "pair_id": spec.pair_id,
@@ -151,6 +258,7 @@ def write_reference_triplet(
                 "attempts": terminal.payload["attempts"],
                 "transitions_applied": terminal.payload["transitions_applied"],
                 "updates_received": terminal.payload["updates_received"],
+                "acknowledgement_lags": _acknowledgement_lags(episode.trace),
                 "trace": trace.relative_to(output).as_posix(),
                 "final_state": final.relative_to(output).as_posix(),
                 "task_spec": task.relative_to(output).as_posix(),
@@ -162,9 +270,9 @@ def write_reference_triplet(
                 "schema_version": SCHEMA_VERSION,
                 "trajectory_source": "reference",
                 "run_id": run_id,
-                "family": base.family,
-                "scenario": base.scenario,
-                "seed": base.seed,
+                "family": None if multiple else base.family,
+                "scenario": None if multiple else base.scenario,
+                "seed": None if multiple else base.seed,
                 "dataset_manifest_sha256": dataset_manifest_sha256,
                 "episodes": episodes,
             }
@@ -172,3 +280,33 @@ def write_reference_triplet(
         + b"\n"
     )
     return all(episode["terminal_status"] == "submitted" for episode in episodes)
+
+
+def _acknowledgement_lags(trace: tuple[TraceRecord, ...]) -> list[dict[str, str | int]]:
+    delivery: dict[str, int] = {}
+    lags: list[dict[str, str | int]] = []
+    for current, following in zip(trace, trace[1:]):
+        if current.kind == "policy_event":
+            event = current.payload.get("event")
+            event_id = event.get("event_id") if isinstance(event, dict) else None
+            if isinstance(event_id, str):
+                delivery[event_id] = current.logical_step
+        if current.kind != "action_attempt":
+            continue
+        action = current.payload.get("action")
+        result = following.payload.get("result")
+        if (
+            isinstance(action, dict)
+            and action.get("operation") == "record_acknowledgement"
+            and isinstance(result, dict)
+            and result.get("code") == "OK"
+        ):
+            acknowledged = action.get("event_id")
+            if isinstance(acknowledged, str) and acknowledged in delivery:
+                lags.append(
+                    {
+                        "event_id": acknowledged,
+                        "intervening_actions": current.logical_step - delivery[acknowledged],
+                    }
+                )
+    return lags

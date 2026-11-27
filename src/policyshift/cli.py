@@ -1,5 +1,6 @@
 """Local command line interface for PolicyShift."""
 
+import json
 from collections.abc import Callable
 from importlib.metadata import version
 from pathlib import Path
@@ -8,25 +9,30 @@ from typing import Annotated, Any
 import typer
 
 from policyshift.actions import ACTION_SCHEMA
-from policyshift.core import VersionedRecord, canonical_json
+from policyshift.core import VersionedRecord, canonical_json, unique_json_keys
 from policyshift.dataset import (
     DEFAULT_RELEASE,
     DatasetManifest,
+    InitialConfig,
+    InitialPackManifest,
     PackError,
     PairManifest,
     Selection,
     TaskManifest,
     build_dataset,
+    build_initial_pack,
     verify_dataset,
     write_dataset,
     write_draft_reviewer,
 )
-from policyshift.department_report import compile_triplet
+from policyshift.department_report import EnvironmentSpec, compile_triplet
 from policyshift.evaluation import EvaluationResult, evaluate_saved_reference
 from policyshift.generation import SCENARIOS
-from policyshift.reference import write_reference_triplet
+from policyshift.reference import write_reference_pack, write_reference_triplet
 from policyshift.replay import ReplayError, load_episode_spec
 from policyshift.runtime import Observation, TraceRecord
+from policyshift.workflow import WORKFLOW_ACTION_SCHEMA, TaskSpec
+from policyshift.workflow_oracle import evaluate_saved_workflow
 
 app = typer.Typer(help="Run and inspect local PolicyShift research workflows.")
 run = typer.Typer(help="Execute local episodes.")
@@ -74,6 +80,8 @@ def schema(contract: str = "record") -> None:
         "trace": TraceRecord.model_json_schema,
         "evaluation": EvaluationResult.model_json_schema,
         "dataset": DatasetManifest.model_json_schema,
+        "initial-pack": InitialPackManifest.model_json_schema,
+        "workflow-action": WORKFLOW_ACTION_SCHEMA.json_schema,
         "task": TaskManifest.model_json_schema,
         "pair": PairManifest.model_json_schema,
     }
@@ -99,7 +107,7 @@ def generate(
     variants: str = "control,restricted,restored",
     release_id: str = DEFAULT_RELEASE,
 ) -> None:
-    """Generate the matched seed-42 dataset and its trust-separated views."""
+    """Generate a registered matched triplet and its trust-separated views."""
     try:
         selection = Selection(family=family, scenario=scenario, seed=seed)
         pack = build_dataset(
@@ -140,6 +148,42 @@ def verify(dataset: Annotated[Path, typer.Option(help="Dataset directory to veri
     )
 
 
+@dataset.command("build")
+def build(
+    config: Annotated[
+        Path, typer.Option(help="Versioned JSON configuration for the initial pack.")
+    ],
+    output: Annotated[Path, typer.Option(help="New dataset directory.")],
+) -> None:
+    """Build the complete initial pack from the registered scenario selections."""
+    try:
+        raw = config.read_bytes()
+        json.loads(raw, object_pairs_hook=unique_json_keys)
+        selected = InitialConfig.model_validate_json(raw)
+        required = {
+            (family, scenario, seed)
+            for (family, scenario), entry in SCENARIOS.items()
+            for seed in entry.seeds
+        }
+        actual = {(item.family, item.scenario, item.seed) for item in selected.selections}
+        if actual != required:
+            raise PackError("The initial pack requires all registered scenario selections.")
+        pack = build_initial_pack(selected)
+        write_dataset(pack, output)
+    except (ValueError, OSError) as exc:
+        _echo_json({"status": "invalid", "reason": str(exc)})
+        raise typer.Exit(code=1) from exc
+    _echo_json(
+        {
+            "status": "generated",
+            "release_id": pack.manifest.release_id,
+            "task_count": pack.manifest.task_count,
+            "pair_count": pack.manifest.pair_count,
+            "manifest_sha256": pack.manifest_sha256,
+        }
+    )
+
+
 @export.command("reviewer")
 def reviewer(
     dataset: Annotated[Path, typer.Option(help="Verified local dataset directory.")],
@@ -176,7 +220,7 @@ def replay(
     except ReplayError as exc:
         _echo_json({"score_valid": False, "reward": None, "code": exc.code, "reason": str(exc)})
         raise typer.Exit(code=1) from exc
-    result = evaluate_saved_reference(spec, episode)
+    result = _evaluate_saved(spec, episode)
     _echo_json(result.model_dump(mode="json"))
     if not result.score_valid:
         raise typer.Exit(code=1)
@@ -189,14 +233,14 @@ def reference(
         Path | None, typer.Option(help="Use the task definitions from a verified dataset.")
     ] = None,
 ) -> None:
-    """Run the seed-42 matched triplet and save the trusted reference artefacts."""
+    """Run local reference policies and save trusted episode files."""
     try:
         if dataset is None:
             submitted = write_reference_triplet(output)
         else:
             _require_separate_output(dataset, output)
             pack = verify_dataset(dataset)
-            submitted = write_reference_triplet(
+            submitted = write_reference_pack(
                 output, pack.specs, dataset_manifest_sha256=pack.manifest_sha256
             )
     except PackError as exc:
@@ -215,19 +259,37 @@ def evaluate_reference(
         Path, typer.Option("--run", help="Saved M1 reference triplet directory.")
     ],
     output: Annotated[Path, typer.Option(help="New directory for the typed evaluation reports.")],
+    dataset: Annotated[
+        Path | None, typer.Option(help="Dataset used to create the reference run.")
+    ] = None,
 ) -> None:
-    """Replay and independently score the saved department report references."""
+    """Replay and independently score the saved reference episodes."""
     try:
+        specs: tuple[TaskSpec, ...] = compile_triplet()
+        if dataset is not None:
+            _require_separate_output(dataset, output)
+            specs = verify_dataset(dataset).specs
         output.mkdir(parents=True)
     except FileExistsError as exc:
         raise typer.BadParameter("Choose an output directory that does not exist.") from exc
+    except PackError as exc:
+        _echo_json({"status": "invalid", "reason": str(exc)})
+        raise typer.Exit(code=1) from exc
 
     results = []
-    for spec in compile_triplet():
-        result = evaluate_saved_reference(spec, reference_run / spec.variant)
-        report = output / f"{spec.variant}.json"
+    for spec in specs:
+        relative = Path(spec.base.scenario) / spec.variant if len(specs) > 3 else Path(spec.variant)
+        result = _evaluate_saved(spec, reference_run / relative)
+        report = (output / relative).with_suffix(".json")
+        report.parent.mkdir(parents=True, exist_ok=True)
         report.write_bytes(canonical_json(result.model_dump(mode="json")) + b"\n")
         results.append(result)
     typer.echo(str(output))
     if any(not result.score_valid or result.reward != 1 for result in results):
         raise typer.Exit(code=1)
+
+
+def _evaluate_saved(spec: TaskSpec, directory: Path) -> EvaluationResult:
+    if isinstance(spec, EnvironmentSpec):
+        return evaluate_saved_reference(spec, directory)
+    return evaluate_saved_workflow(spec, directory)
