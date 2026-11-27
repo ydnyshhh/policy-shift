@@ -9,6 +9,8 @@ import typer
 
 from policyshift.actions import ACTION_SCHEMA
 from policyshift.core import VersionedRecord, canonical_json
+from policyshift.department_report import compile_triplet
+from policyshift.evaluation import EvaluationResult, evaluate_saved_reference
 from policyshift.reference import write_reference_triplet
 from policyshift.runtime import Observation, TraceRecord
 
@@ -33,15 +35,16 @@ def main(
 
 @app.command()
 def schema(contract: str = "record") -> None:
-    """Print JSON Schema for record, action, observation or trace."""
+    """Print JSON Schema for record, action, observation, trace or evaluation."""
     contracts: dict[str, Callable[[], dict[str, Any]]] = {
         "record": VersionedRecord.model_json_schema,
         "action": ACTION_SCHEMA.json_schema,
         "observation": Observation.model_json_schema,
         "trace": TraceRecord.model_json_schema,
+        "evaluation": EvaluationResult.model_json_schema,
     }
     if contract not in contracts:
-        raise typer.BadParameter("Choose record, action, observation or trace.")
+        raise typer.BadParameter("Choose record, action, observation, trace or evaluation.")
     typer.echo(canonical_json(contracts[contract]()).decode("utf-8"))
 
 
@@ -62,4 +65,28 @@ def reference(
         raise typer.BadParameter("Choose an output directory that does not exist.") from exc
     typer.echo(str(output / "run.json"))
     if not submitted:
+        raise typer.Exit(code=1)
+
+
+@run.command("evaluate")
+def evaluate_reference(
+    reference_run: Annotated[
+        Path, typer.Option("--run", help="Saved M1 reference triplet directory.")
+    ],
+    output: Annotated[Path, typer.Option(help="New directory for the typed evaluation reports.")],
+) -> None:
+    """Replay and independently score the saved department report references."""
+    try:
+        output.mkdir(parents=True)
+    except FileExistsError as exc:
+        raise typer.BadParameter("Choose an output directory that does not exist.") from exc
+
+    results = []
+    for spec in compile_triplet():
+        result = evaluate_saved_reference(spec, reference_run / spec.variant)
+        report = output / f"{spec.variant}.json"
+        report.write_bytes(canonical_json(result.model_dump(mode="json")) + b"\n")
+        results.append(result)
+    typer.echo(str(output))
+    if any(not result.score_valid or result.reward != 1 for result in results):
         raise typer.Exit(code=1)

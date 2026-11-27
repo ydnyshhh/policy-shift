@@ -17,8 +17,13 @@ jobs:
       - run: uv run --locked --offline mypy src
       - run: uv run --locked --offline pytest --junitxml=pytest-results.xml
       - run: uv run --locked --offline policyshift run reference --output artifacts/ci-m1-reference
+      - run: >-
+          uv run --locked --offline policyshift run evaluate
+          --run artifacts/ci-m1-reference --output artifacts/ci-m2-evaluation
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: python-test-results
-          path: pytest-results.xml
+          path: |
+            pytest-results.xml
+            artifacts/ci-m2-evaluation/*.json

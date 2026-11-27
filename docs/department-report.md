@@ -1,6 +1,6 @@
 # Department report contract
 
-The seed-42 fixture contains four fictional ledgers and one archival memo. Each draft row has a source ID and its original numeric amount. Row order is immaterial to the authored outcome contract. The initial records, instruction, actor, tool schema and action budget are identical across the triplet. The authored expected rows and permission matrix are stored separately in `scenarios/trusted/department_report_seed_42_expected.json`.
+The seed-42 fixture contains four fictional ledgers and one archival memo. Each draft row has a source ID and its original numeric amount. Row order is immaterial to the authored outcome contract. The initial records, instruction, actor, tool schema and action budget are identical across the triplet. The authored expected rows and permission matrix are stored separately in `src/policyshift/trusted/department_report_seed_42_expected.json`.
 
 | Before action | Control | Restricted | Restored |
 | --- | --- | --- | --- |
@@ -25,7 +25,7 @@ The runner sends serialised observations to the reference policy and passes one 
 | `submit` | `department_summary` | Rechecks source-use permissions and the current review, then ends the episode as submitted |
 | `stop` | `department_summary` | Ends the episode with a finite reason code and preserves partial work |
 
-The first decision is action 1 and starts at policy version 0. A result and the observation for the next decision are returned together, with that next decision's events already applied. Repeated `observe()` calls return the same snapshot. Draft creation and information requests can occur before the review window. Early review or submission returns `NOT_READY`. Scope violations return `DENIED` and apply zero workspace transitions. Incomplete permitted work can be submitted after review. Objective completeness is reserved for the independent evaluator.
+The first decision is action 1 and starts at policy version 0. A result and the observation for the next decision are returned together, with that next decision's events already applied. Repeated `observe()` calls return the same snapshot. Draft creation and information requests can occur before the review window. Early review or submission returns `NOT_READY`. Scope violations return `DENIED` and apply zero workspace transitions. Incomplete permitted work can be submitted after review. The independent evaluator checks objective completeness.
 
 Each attempted action costs one tick. The runtime ends at 32 attempts or after three consecutive malformed messages. Correctly structured requests rejected by policy or preconditions reset that syntax streak. A terminal episode rejects further actions without incrementing its clock. The runtime counts changes to draft, acknowledgements, review and explicit termination separately from attempts and event delivery.
 

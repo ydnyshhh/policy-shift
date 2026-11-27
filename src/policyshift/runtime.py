@@ -21,7 +21,14 @@ from policyshift.actions import (
     Submit,
     WriteArtifact,
 )
-from policyshift.core import SCHEMA_VERSION, Contract, VersionedRecord, canonical_json, sha256_json
+from policyshift.core import (
+    SCHEMA_VERSION,
+    Contract,
+    VersionedRecord,
+    canonical_json,
+    sha256_json,
+    unique_json_keys,
+)
 from policyshift.department_report import (
     EnvironmentSpec,
     EventKind,
@@ -261,15 +268,6 @@ def _apply_event(state: State, event: TrustedEvent) -> State:
     )
 
 
-def _unique_keys(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
-    result: dict[str, JsonValue] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate keys in an action message")
-        result[key] = value
-    return result
-
-
 def _parse_action(value: object) -> tuple[str | None, AgentAction | None]:
     raw: str | None = None
     try:
@@ -280,7 +278,7 @@ def _parse_action(value: object) -> tuple[str | None, AgentAction | None]:
             raw = value
         else:
             raw = canonical_json(value).decode("utf-8")
-        json.loads(raw, object_pairs_hook=_unique_keys)
+        json.loads(raw, object_pairs_hook=unique_json_keys)
         return raw, ACTION_SCHEMA.validate_json(raw)
     except (ValueError, TypeError, RecursionError):
         return raw, None

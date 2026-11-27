@@ -24,6 +24,15 @@ uv run --locked --offline policyshift schema --contract action
 uv run --locked --offline policyshift run reference --output artifacts/department-report-seed-42
 ```
 
-Use a new output directory for each run. It contains `run.json` and a labelled `reference.jsonl` and `final_state.json` for each variant. These files contain trusted synthetic run data. The tests compare final rows and policy scopes against separately authored expectations. Independent scoring and trace replay are scheduled for M2.
+Use a new output directory for each run. It contains `run.json` and a labelled `reference.jsonl` and `final_state.json` for each variant. These files contain trusted synthetic run data.
+
+## Replay and score the references
+
+```console
+uv run --locked --offline policyshift run evaluate --run artifacts/department-report-seed-42 --output artifacts/department-report-evaluation
+uv run --locked --offline policyshift schema --contract evaluation
+```
+
+The evaluator replays each episode from its recorded raw actions and scores it against the authored outcome and permission contract. It writes one typed result per variant, including any integrity diagnostics. The command exits nonzero if any reference fails to earn full reward. See the [evaluation contract](docs/evaluation.md).
 
 See the [department report contract](docs/department-report.md) and the [research specification](docs/research-specification.md). Apache-2.0 remains proposed pending owner approval.

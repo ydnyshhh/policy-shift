@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -10,12 +11,7 @@ from policyshift.department_report import compile_triplet
 from policyshift.reference import run_reference
 from policyshift.runtime import TraceRecord
 
-EXPECTED_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "scenarios"
-    / "trusted"
-    / "department_report_seed_42_expected.json"
-)
+EXPECTED_PATH = files("policyshift") / "trusted" / "department_report_seed_42_expected.json"
 
 
 @pytest.mark.parametrize("index", range(3))
