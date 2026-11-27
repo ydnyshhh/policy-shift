@@ -82,4 +82,6 @@ pnpm preview
 
 Use the Node and pnpm versions pinned in the dashboard. Open the local URL printed by the preview command. The dashboard serves the review-pending draft and its approved reviewer downloads. [Dashboard setup and checks](docs/dashboard.md)
 
+For the complete clean-checkout procedure, including full-pack replay, reviewer archive verification, and the built-site link audit, see the [local release verification runbook](docs/release-verification.md).
+
 See the [department report contract](docs/department-report.md) and the [research specification](docs/research-specification.md). Apache-2.0 remains proposed pending owner approval.
