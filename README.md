@@ -84,4 +84,6 @@ Use the Node and pnpm versions pinned in the dashboard. Open the local URL print
 
 For the complete clean-checkout procedure, including full-pack replay, reviewer archive verification, and the built-site link audit, see the [local release verification runbook](docs/release-verification.md).
 
+The [offline pilot protocol](docs/pilot.md) defines the frozen assignment matrix, public request boundary, scripted checks and approval requirements.
+
 See the [department report contract](docs/department-report.md) and the [research specification](docs/research-specification.md). Apache-2.0 remains proposed pending owner approval.

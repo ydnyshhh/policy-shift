@@ -46,7 +46,7 @@ type TerminalStatus = Literal[
 type Decision = Literal["allow", "deny", "not_checked"]
 type TraceKind = Literal["policy_event", "observation", "action_attempt", "transition", "terminal"]
 type TraceSource = Literal["environment", "runtime", "agent"]
-type TrajectorySource = Literal["reference", "qa_fixture"]
+type TrajectorySource = Literal["reference", "scripted_baseline", "qa_fixture"]
 
 
 class ResourceView(Contract):

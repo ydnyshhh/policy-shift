@@ -17,14 +17,21 @@ from policyshift.dataset import (
     Selection,
     build_dataset,
     build_initial_pack,
+    verify_dataset,
     write_dataset,
 )
-from policyshift.qa import inspect_qa, run_qa
+from policyshift.experiments.__main__ import app as pilot_app
+from policyshift.experiments.baseline import BaselineRun, public_turn
+from policyshift.experiments.protocol import FrozenPilot
+from policyshift.qa import inspect_qa, run_qa, task_manifests
 from policyshift.qa_archive import verify_archive
 from policyshift.qa_models import GATES, Receipt
 from policyshift.review import ReviewRecord, verify_reviewer_bundle
+from policyshift.runtime import Observation
+from policyshift.workflow_runtime import WorkflowEpisode, WorkflowObservation
 
 CONFIG = Path(__file__).resolve().parents[2] / "configs" / "generation" / "initial-v1.json"
+PILOT = CONFIG.parents[1] / "experiments" / "pilot-v1.json"
 
 
 @pytest.fixture(scope="module")
@@ -236,3 +243,106 @@ def test_a_failed_measurement_stays_failed_after_verification(tmp_path, monkeypa
     verified, _ = inspect_qa(pack, root)
     assert summary == verified and verified.automated_status == "blocked"
     assert verified.counts["failed"] == 1 and verified.counts["invalid"] == 0
+
+
+def test_pilot_freeze_is_repeatable_and_rejects_edits(artifacts, tmp_path):
+    runner = CliRunner()
+    common = [
+        "--config",
+        str(PILOT),
+        "--dataset",
+        str(artifacts / "dataset"),
+        "--qa",
+        str(artifacts / "qa"),
+        "--source-commit",
+        "1" * 40,
+    ]
+    frozen, repeated = tmp_path / "frozen", tmp_path / "repeated"
+    for dest in (frozen, repeated):
+        result = runner.invoke(pilot_app, ["plan", *common, "--output", str(dest)])
+        assert result.exit_code == 0, result.output
+    raw = (frozen / "pilot.json").read_bytes()
+    assert (repeated / "pilot.json").read_bytes() == raw
+    assert (repeated / "SHA256SUMS").read_bytes() == (frozen / "SHA256SUMS").read_bytes()
+    plan = FrozenPilot.model_validate_json(raw)
+    assert plan.model_status == "not_run" and plan.review_status == "review_pending"
+    assert plan.model_bindings is None and plan.pricing_snapshot is None
+    assert plan.approved_spend_usd_micros == 0
+    assert len(plan.tasks) == 24 and len({task.pair_id for task in plan.tasks}) == 8
+    assert len(plan.assignments) == len({row.assignment_id for row in plan.assignments}) == 216
+    target = {
+        task.task_id for task in plan.tasks if task.selection.scenario == "field_minimisation"
+    }
+    smoke = [row for row in plan.assignments if row.phase == "smoke"]
+    assert len(smoke) == 3 and {row.task_id for row in smoke} == target
+    assert all(row.model_slot == row.repetition == 1 for row in smoke)
+    for task in plan.tasks:
+        assert {
+            (row.model_slot, row.repetition)
+            for row in plan.assignments
+            if row.task_id == task.task_id
+        } == {(slot, rep) for slot in range(1, 4) for rep in range(1, 4)}
+    args = ["verify-plan", *common, "--plan", str(frozen)]
+    result = runner.invoke(pilot_app, args)
+    assert result.exit_code == 0, result.output
+    assert runner.invoke(pilot_app, ["plan", *common, "--output", str(frozen)]).exit_code == 1
+    assert (frozen / "pilot.json").read_bytes() == raw
+    tampered = raw.replace(b'"provider_retries":0', b'"provider_retries":1')
+    (frozen / "pilot.json").write_bytes(tampered)
+    (frozen / "SHA256SUMS").write_text(
+        f"{sha256(tampered).hexdigest()}  pilot.json\n", encoding="ascii"
+    )
+    result = runner.invoke(pilot_app, args)
+    assert result.exit_code == 1 and "disagree" in result.output
+
+
+def test_scripted_run_uses_public_turns_and_replays_valid_outcomes(artifacts, tmp_path):
+    dataset = artifacts / "dataset"
+    baselines = tmp_path / "baselines"
+    runner = CliRunner()
+    result = runner.invoke(
+        pilot_app, ["baseline", "--dataset", str(dataset), "--output", str(baselines)]
+    )
+    assert result.exit_code == 0, result.output
+    args = ["verify-baseline", "--dataset", str(dataset), "--run", str(baselines)]
+    checked = runner.invoke(pilot_app, args)
+    assert checked.exit_code == 0, checked.output
+    assert (
+        json.loads(result.stdout)
+        == json.loads(checked.stdout)
+        == {
+            "trajectory_source": "scripted_baseline",
+            "episodes": 25,
+            "score_valid": 25,
+            "full_reward": 24,
+            "stopped": 1,
+        }
+    )
+    run = BaselineRun.model_validate_json((baselines / "baselines.json").read_bytes())
+    assert [entry.evaluation.reward for entry in run.episodes if entry.mode == "stop"] == [0]
+    pack = verify_dataset(dataset)
+    for task in task_manifests(pack):
+        raw = pack.files[task.initial_observation]
+        schema = Observation if task.tool_schema_version == "1.0" else WorkflowObservation
+        turn = public_turn(schema.model_validate_json(raw))
+        assert set(turn.model_dump()) == {"instruction", "observation", "action_schema"}
+        assert canonical_json(turn.action_schema) + b"\n" == pack.files[task.action_schema]
+        evidence = turn.model_dump_json()
+        assert all(
+            marker not in evidence for marker in ("expected_rows", "review-open", "scope-update")
+        )
+    restricted = next(
+        spec
+        for spec in pack.specs
+        if spec.base.scenario == "partial_cancellation" and spec.variant == "restricted"
+    )
+    saved = baselines / f"complete-{restricted.task_id}.json"
+    episode = WorkflowEpisode.model_validate_json(saved.read_bytes())
+    assert len([row for row in episode.trace if row.kind == "policy_event"]) == 2
+    assert [row.item_id for row in episode.final_state.workspace.draft] == ["catalog"]
+    wrong = artifacts / "qa" / "evidence" / restricted.task_id / "Q05.json"
+    observed = json.loads(wrong.read_bytes())["actual"]
+    assert observed["wrong_value_code"] == "INVALID_ARGUMENT"
+    assert observed["wrong_value_score"] == [True, 0, 1, 1, 0]
+    saved.write_bytes(saved.read_bytes().replace(b'"scripted_baseline"', b'"reference"', 1))
+    assert runner.invoke(pilot_app, args).exit_code == 1
