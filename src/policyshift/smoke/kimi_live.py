@@ -118,8 +118,9 @@ def collect(
     available_usd: Decimal,
     wire: ActionWire | None = None,
     binding_sha256: str = BINDING_SHA256,
+    approved_wire_sha256: str | None = None,
 ) -> dict[str, JsonValue]:
-    if wire is not None and source != "offline_fixture":
+    if wire is not None and source == "openrouter" and approved_wire_sha256 != binding_sha256:
         raise CollectionBlocked("revised_wire_only_available_offline")
     render = kimi.request_body if wire is None else wire.request_body
     output.mkdir(parents=True)

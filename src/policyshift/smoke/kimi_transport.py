@@ -109,7 +109,7 @@ class OpenRouter:
             money(data.get("limit_remaining")),
         )
 
-    def verify_route(self) -> None:
+    def verify_route(self, *, structured_outputs: bool = False) -> None:
         model_data = self._request(f"/models/{kimi.MODEL}/endpoints", authenticated=False).get(
             "data"
         )
@@ -132,15 +132,16 @@ class OpenRouter:
         route = matches[0]
         price = route.get("pricing")
         parameters = route.get("supported_parameters")
+        required = {"max_tokens", "temperature", "top_p", "reasoning", "response_format"}
+        if structured_outputs:
+            required.add("structured_outputs")
         if (
             route.get("name") != f"{kimi.PROVIDER} | {kimi.UPSTREAM_MODEL}"
             or route.get("status") != 0
             or route.get("context_length") != kimi.CONTEXT_TOKENS
             or tokens(route.get("max_completion_tokens")) < kimi.COMPLETION_TOKENS
             or not isinstance(parameters, list)
-            or not {"max_tokens", "temperature", "top_p", "reasoning", "response_format"}.issubset(
-                parameters
-            )
+            or not required.issubset(parameters)
             or not isinstance(price, dict)
             or money(price.get("prompt")) * MICROS != PROMPT_PRICE
             or money(price.get("completion")) * MICROS != COMPLETION_PRICE

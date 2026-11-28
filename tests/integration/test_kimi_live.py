@@ -7,7 +7,7 @@ from policyshift.experiments.baseline import ScriptedBaseline, public_turn
 from policyshift.generation import compile_registered
 from policyshift.smoke import kimi, kimi_live, kimi_v3
 from policyshift.smoke.collector import CollectionBlocked, SmokeTask
-from policyshift.smoke.kimi_transport import CAP_USD, REQUEST_RESERVE_USD, usage_from
+from policyshift.smoke.kimi_transport import CAP_USD, REQUEST_RESERVE_USD, OpenRouter, usage_from
 from policyshift.workflow_runtime import WorkflowObservation, WorkflowSimulator
 
 
@@ -110,6 +110,42 @@ def test_missing_cost_cannot_be_treated_as_zero():
     del reply["usage"]["cost"]
     with pytest.raises(CollectionBlocked, match="missing_price_or_charge"):
         usage_from(reply)
+
+
+def test_v3_requires_structured_outputs_on_the_pinned_route(monkeypatch):
+    route = {
+        "tag": "wafer/us",
+        "name": "Wafer | moonshotai/kimi-k3-20260715",
+        "status": 0,
+        "context_length": kimi.CONTEXT_TOKENS,
+        "max_completion_tokens": kimi.COMPLETION_TOKENS,
+        "supported_parameters": [
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "reasoning",
+            "response_format",
+        ],
+        "pricing": {
+            "prompt": "0.000000276",
+            "completion": "0.0000096",
+            "input_cache_read": "0.00000013",
+        },
+    }
+    client = OpenRouter("fixture-key")
+
+    def read(path, *, authenticated):
+        assert authenticated is False
+        if path == "/endpoints/zdr":
+            return {"data": [{"tag": "wafer/us", "model_id": "moonshotai/kimi-k3"}]}
+        return {"data": {"endpoints": [route]}}
+
+    monkeypatch.setattr(client, "_request", read)
+    client.verify_route()
+    with pytest.raises(CollectionBlocked, match="pinned_route_settings_or_prices_changed"):
+        client.verify_route(structured_outputs=True)
+    route["supported_parameters"].append("structured_outputs")
+    client.verify_route(structured_outputs=True)
 
 
 @pytest.mark.parametrize(
