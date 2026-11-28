@@ -29,6 +29,7 @@ from policyshift.study_live.settlement import (
     Completion,
     Generation,
     Preflight,
+    SettlementPending,
     completion_from,
     validate_settlement,
 )
@@ -206,7 +207,9 @@ def collect(
                 ending = Ending(
                     assignment_id=assignment.id,
                     reason=str(exc),
-                    provider_error=exc.evidence if isinstance(exc, ProviderHTTPFailure) else None,
+                    provider_error=exc.evidence
+                    if isinstance(exc, (ProviderHTTPFailure, SettlementPending))
+                    else None,
                 )
                 print(f"Collection stopped after {seq} reservations. {ending.reason}", flush=True)
                 break

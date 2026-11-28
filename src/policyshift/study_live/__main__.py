@@ -9,6 +9,7 @@ from pathlib import Path
 from policyshift.dataset import PackError
 from policyshift.study.plan import load
 from policyshift.study_live.collection import cohort, collect, verify
+from policyshift.study_live.recovery import prepare
 from policyshift.study_live.settlement import Client, check_preflight
 
 
@@ -25,10 +26,25 @@ def main() -> None:
             command.add_argument("--run", type=Path, required=True)
     read = commands.add_parser("verify")
     read.add_argument("--run", type=Path, required=True)
+    recovery = commands.add_parser("prepare-continuation")
+    recovery.add_argument("--run", type=Path, required=True)
+    recovery.add_argument("--reconciliation", type=Path, required=True)
+    recovery.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
         plan, tasks = load(args.dataset, args.plan, getattr(args, "qa", None))
         cohort(plan)
+        if args.command == "prepare-continuation":
+            if any(
+                args.output.resolve().is_relative_to(path.resolve())
+                for path in (args.dataset, args.plan, args.run)
+            ):
+                raise PackError("Choose a new output directory outside the original inputs.")
+            proposal = prepare(plan, tasks, args.run, args.reconciliation, args.output)
+            print(
+                json.dumps(proposal.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+            )
+            return
         if args.command in ("collect", "preflight"):
             if args.command == "collect" and (
                 args.run.exists()

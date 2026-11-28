@@ -4,8 +4,10 @@ import json
 from decimal import Decimal
 from pathlib import Path
 from re import fullmatch
-from time import sleep
+from time import monotonic, sleep
 from urllib.parse import urlencode
+
+from pydantic import JsonValue
 
 from policyshift.core import Contract, unique_json_keys
 from policyshift.dataset import _read
@@ -24,6 +26,8 @@ from policyshift.smoke.kimi_transport import (
 from policyshift.study.plan import Plan
 
 CAP = Decimal(12)
+SETTLEMENT_RETRY_WINDOW_SECONDS = 120
+SETTLEMENT_BACKOFF_SECONDS = (1, 2, 4, 8, 15, 30, 30, 30)
 
 
 class Meter(Contract):
@@ -57,6 +61,17 @@ class Preflight(Contract):
     historical_matches: tuple[Generation, ...]
 
 
+class SettlementPending(CollectionBlocked):
+    def __init__(self, generation_id: str, lookups: int, last_error: dict[str, JsonValue]) -> None:
+        super().__init__("generation_settlement_unavailable")
+        self.evidence: dict[str, JsonValue] = {
+            **last_error,
+            "generation_id": generation_id,
+            "lookup_attempts": lookups,
+            "lookup_retry_window_seconds": SETTLEMENT_RETRY_WINDOW_SECONDS,
+        }
+
+
 class Client(OpenRouter):
     def dispatch(self, plan: Plan, body: bytes) -> dict[str, object]:
         if not 0 < len(body) <= plan.settings.max_body_bytes:
@@ -64,18 +79,35 @@ class Client(OpenRouter):
         return self._request("/chat/completions", body=body)
 
     def generation(self, generation_id: str) -> Generation:
+        """Poll one generation ID with GET only. A pending record keeps its original hold."""
         if not fullmatch(r"gen-[A-Za-z0-9_-]{1,120}", generation_id):
             raise CollectionBlocked("invalid_generation_identity")
         path = "/generation?" + urlencode({"id": generation_id})
-        for pause in (0, 1, 2, 4, 8):
-            if pause:
-                sleep(pause)
+        deadline = monotonic() + SETTLEMENT_RETRY_WINDOW_SECONDS
+        lookups = 0
+        last_error: dict[str, JsonValue] = {}
+        for delay in (*SETTLEMENT_BACKOFF_SECONDS, None):
+            lookups += 1
             try:
                 return generation_from(self._request(path))
             except ProviderHTTPFailure as exc:
                 if exc.evidence.get("status") not in (404, 429):
                     raise
-        raise CollectionBlocked("generation_settlement_unavailable")
+                last_error = exc.evidence
+            except CollectionBlocked as exc:
+                if str(exc) not in ("provider_timeout", "provider_io_error"):
+                    raise
+                last_error = {"reason": str(exc)}
+            retry_after = last_error.get("retry_after_seconds")
+            if delay is None:
+                break
+            pause = max(delay, retry_after if type(retry_after) is int else 0)
+            if monotonic() + pause >= deadline:
+                break
+            sleep(pause)
+            if monotonic() >= deadline:
+                break
+        raise SettlementPending(generation_id, lookups, last_error)
 
 
 def generation_from(envelope: dict[str, object]) -> Generation:

@@ -6,12 +6,15 @@ from decimal import Decimal
 import pytest
 from test_controlled_study import design, task_pack  # noqa: F401
 
+from policyshift.dataset import PackError, _json_line
 from policyshift.smoke.collector import CollectionBlocked
-from policyshift.smoke.kimi_transport import REQUEST_RESERVE_USD
-from policyshift.study_live import collection
+from policyshift.smoke.kimi_transport import REQUEST_RESERVE_USD, ProviderHTTPFailure
+from policyshift.study_live import collection, settlement
+from policyshift.study_live.recovery import prepare
 from policyshift.study_live.settlement import (
     Client,
     Preflight,
+    SettlementPending,
     generation_from,
     validate_settlement,
 )
@@ -163,3 +166,146 @@ def test_metering_rejects_changed_paid_generation_identity_and_amount():
             generation_from(raw)
     with pytest.raises(CollectionBlocked, match="settlement_disagree"):
         validate_settlement(expected.meter, generation_from(generation("gen-different")))
+
+
+@pytest.fixture
+def metadata_clock(monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(settlement, "monotonic", lambda: clock[0])
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(settlement, "sleep", sleep)
+    return clock
+
+
+def test_delayed_lookup_survives_original_polling_window(metadata_clock, monkeypatch):
+    client = Client("test-fixture")
+    starts = []
+
+    def lookup(path, *, body=None):
+        assert body is None and path == "/generation?id=gen-fixture"
+        starts.append(metadata_clock[0])
+        if len(starts) <= 5:
+            raise ProviderHTTPFailure(404, {"status": 404})
+        return generation("gen-fixture")
+
+    monkeypatch.setattr(client, "_request", lookup)
+    assert client.generation("gen-fixture") == generation_from(generation("gen-fixture"))
+    assert starts == [0, 1, 3, 7, 15, 30]
+
+
+def test_lookup_honours_retry_after_and_preserves_last_failure(metadata_clock, monkeypatch):
+    client = Client("test-fixture")
+    starts = []
+
+    def lookup(path, *, body=None):
+        assert body is None and path == "/generation?id=gen-fixture"
+        starts.append(metadata_clock[0])
+        raise ProviderHTTPFailure(429, {"status": 429, "retry_after_seconds": 60})
+
+    monkeypatch.setattr(client, "_request", lookup)
+    with pytest.raises(SettlementPending) as pending:
+        client.generation("gen-fixture")
+    assert starts == [0, 60]
+    assert pending.value.evidence == {
+        "status": 429,
+        "retry_after_seconds": 60,
+        "generation_id": "gen-fixture",
+        "lookup_attempts": 2,
+        "lookup_retry_window_seconds": 120,
+    }
+
+
+def test_permanent_lookup_failure_stops_immediately(metadata_clock, monkeypatch):
+    client = Client("test-fixture")
+    starts = []
+
+    def lookup(path, *, body=None):
+        assert body is None and path == "/generation?id=gen-fixture"
+        starts.append(metadata_clock[0])
+        raise ProviderHTTPFailure(401, {"status": 401})
+
+    monkeypatch.setattr(client, "_request", lookup)
+    with pytest.raises(ProviderHTTPFailure, match="openrouter_http_401"):
+        client.generation("gen-fixture")
+    assert starts == [0]
+
+
+@pytest.mark.parametrize("terminal_response", [False, True])
+def test_delayed_receipt_prepares_exact_next_turn_without_mutating_original(
+    design,  # noqa: F811
+    terminal_response,
+    tmp_path,
+    monkeypatch,
+):
+    plan, tasks = design
+    monkeypatch.setattr(collection, "APPROVED_PLAN", plan.sha256)
+    root = tmp_path / "original"
+
+    class Delayed(FakeClient):
+        def dispatch(self, plan, body):
+            reply = super().dispatch(plan, body)
+            if not terminal_response:
+                message = reply["choices"][0]["message"]
+                data = json.loads(message["content"])
+                data["action"]["operation"] = "get_task_status"
+                message["content"] = json.dumps(data)
+            return reply
+
+        def generation(self, generation_id):
+            raise SettlementPending(generation_id, 8, {"status": 404})
+
+    fake = Delayed(root)
+    original = collection.collect(
+        plan,
+        tasks,
+        root,
+        fake,
+        Preflight(
+            key_usage_usd=Decimal(1),
+            key_byok_usage_usd=Decimal(0),
+            key_remaining_usd=Decimal(49),
+            historical_matches=(),
+        ),
+    )
+    assert original.held_usd == REQUEST_RESERVE_USD
+    assert original.ending.provider_error["status"] == 404
+    original_artifacts = {path.name: path.read_bytes() for path in root.iterdir()}
+    proof = {
+        "request": 1,
+        "generation": "gen-fixture-1",
+        "reported_cost_usd": str(COST),
+        "generation_verification": generation_from(generation("gen-fixture-1")).model_dump(
+            mode="json"
+        ),
+        "key_usage_usd": str(Decimal(1) + COST),
+        "key_byok_usage_usd": "0",
+        "key_remaining_usd": str(Decimal(49) - COST),
+    }
+    receipt = tmp_path / "receipt.json"
+    receipt.write_bytes(_json_line(proof))
+    output = tmp_path / "recovery"
+    proposal = prepare(plan, tasks, root, receipt, output)
+    continuation = prepare(plan, tasks, root, receipt, tmp_path / "independent")
+    assert proposal == continuation and proposal.approval_status == "pending"
+    assert proposal.next_request.ordinal == 2
+    assert proposal.next_request.logical_action == (1 if terminal_response else 2)
+    assert (
+        proposal.next_request.assignment_id
+        == plan.assignments[int(terminal_response)].assignment.id
+    )
+    assert proposal.maximum_additional_spend_usd == Decimal(12) - COST
+    assert proposal.previous_verified_spend_usd == COST and proposal.prior_unresolved_usd == 0
+    assert len(proposal.work) == (8 if terminal_response else 9)
+    assert fake.dispatches == 1
+    assert {path.name: path.read_bytes() for path in root.iterdir()} == original_artifacts
+    assert collection.verify(plan, tasks, root) == original
+    with pytest.raises(PackError, match="outside the original run"):
+        prepare(plan, tasks, root, receipt, root / "bad-output")
+
+    receipt.write_bytes(_json_line({**proof, "key_usage_usd": "1"}))
+    with pytest.raises(PackError, match="verified charges"):
+        prepare(plan, tasks, root, receipt, tmp_path / "unbalanced")
+    assert not (tmp_path / "unbalanced").exists()
