@@ -39,6 +39,7 @@ from policyshift.study_live.settlement import (
     Client,
     Completion,
     Generation,
+    Meter,
     Preflight,
     SettlementPending,
     completion_from,
@@ -80,6 +81,11 @@ class Segment(Contract):
     preflight: Preflight
 
 
+class CancellationLink(Contract):
+    segment: Segment
+    cancelled_receipt: Generation
+
+
 class Usage(Contract):
     reserved: int
     settled: int
@@ -99,7 +105,8 @@ class Result(Contract):
     def valid_share(self) -> float | None:
         if self.assessment is None:
             return None
-        return self.assessment.metrics.decoded_actions / self.usage.settled
+        metrics = self.assessment.metrics
+        return metrics.decoded_actions / (metrics.decoded_actions + metrics.unclassifiable_actions)
 
 
 class Group(Contract):
@@ -221,17 +228,37 @@ def _prefix_sha256(conn: sqlite3.Connection, count: int) -> str:
     )
 
 
-def _validate_response(row: Completion, seen: set[str]) -> None:
-    meter = row.meter
+def _validate_meter(meter: Meter, seen: set[str]) -> None:
     if (
-        row.model not in (kimi.MODEL, kimi.UPSTREAM_MODEL)
-        or row.provider not in (kimi.PROVIDER, kimi.PROVIDER_SLUG)
-        or meter.generation in seen
+        meter.generation in seen
         or not 0 < meter.prompt <= kimi.CONTEXT_TOKENS
         or not 0 <= meter.completion <= kimi.COMPLETION_TOKENS
         or not 0 <= meter.cost_usd <= cost_ceiling(meter.prompt, meter.completion)
     ):
         raise CollectionBlocked("response_route_usage_or_generation_unverified")
+
+
+def _validate_response(row: Completion, seen: set[str]) -> None:
+    if row.model not in (kimi.MODEL, kimi.UPSTREAM_MODEL) or row.provider not in (
+        kimi.PROVIDER,
+        kimi.PROVIDER_SLUG,
+    ):
+        raise CollectionBlocked("response_route_usage_or_generation_unverified")
+    _validate_meter(row.meter, seen)
+
+
+def _restore_actions(
+    conn: sqlite3.Connection, assignment: str, env: Environment
+) -> tuple[list[Turn], list[ReplyEvidence]]:
+    history: list[Turn] = []
+    evidence = [
+        _apply(env, history, Completion.model_validate_json(raw))
+        for (raw,) in conn.execute(
+            "SELECT response FROM turn WHERE assignment=? AND settlement IS NOT NULL ORDER BY seq",
+            (assignment,),
+        )
+    ]
+    return history, evidence
 
 
 def _drive(
@@ -241,6 +268,7 @@ def _drive(
     launch: Launch,
     client: FollowupClient,
     segment: Segment | None = None,
+    cancelled: Generation | None = None,
 ) -> None:
     seen = {row.meter.generation for row in launch.preflight.historical_matches}
     billed = Decimal(0)
@@ -253,15 +281,22 @@ def _drive(
         billed = segment.prior_spend_usd
         seen.update(
             Generation.model_validate_json(raw).meter.generation
-            for (raw,) in conn.execute("SELECT settlement FROM turn")
+            for (raw,) in conn.execute("SELECT settlement FROM turn WHERE settlement IS NOT NULL")
         )
-        cells = cells[2:]
+        start = next(
+            i for i, cell in enumerate(cells) if cell.assignment.id == segment.first_assignment
+        )
+        cells = cells[start:]
+    if cancelled is not None:
+        seen.add(cancelled.meter.generation)
     for cell in cells:
         assignment = cell.assignment
         task = tasks[assignment.task_id]
         env = Environment(task, launch.run_id)
         history: list[Turn] = []
         evidence: list[ReplyEvidence] = []
+        if cancelled is not None and cell == cells[0]:
+            history, evidence = _restore_actions(conn, assignment.id, env)
         try:
             while not env.frame.terminal:
                 if seq >= plan.max_requests or len(history) >= assignment.action_cap:
@@ -403,6 +438,17 @@ def _read_segment(conn: sqlite3.Connection) -> Segment | None:
     return Segment.model_validate_json(raw)
 
 
+def _read_cancellation(conn: sqlite3.Connection) -> CancellationLink | None:
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cancellation_continuation'"
+    ).fetchone():
+        return None
+    raw = _one_row(conn, "SELECT body FROM cancellation_continuation")
+    if raw is None:
+        raise PackError("Missing cancellation continuation record.")
+    return CancellationLink.model_validate_json(raw)
+
+
 def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) -> Report:
     launch_raw = _one_row(conn, "SELECT body FROM launch")
     if launch_raw is None:
@@ -435,6 +481,17 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         or segment.first_assignment != plan.assignments[2].assignment.id
     ):
         raise PackError("Linked prefix does not match the continuation record.")
+    cancellation = _read_cancellation(conn)
+    resumed = cancellation.segment if cancellation is not None else None
+    if resumed is not None and (
+        segment is None
+        or not segment.prior_requests < resumed.prior_requests <= len(rows)
+        or not segment.prior_spend_usd <= resumed.prior_spend_usd < launch.cap_usd
+        or resumed.prefix_sha256 != _prefix_sha256(conn, resumed.prior_requests)
+        or resumed.first_assignment != plan.assignments[6].assignment.id
+        or rows[resumed.prior_requests - 1].assignment != resumed.first_assignment
+    ):
+        raise PackError("Interrupted prefix does not match the cancellation continuation record.")
     last = -1
     for index, row in enumerate(rows, 1):
         position = positions.get(row.assignment, -1)
@@ -453,6 +510,15 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
                 segment.first_request_bytes,
             ):
                 raise PackError("Linked journal did not start at the approved request.")
+        if (
+            resumed is not None
+            and index == resumed.prior_requests + 1
+            and (row.assignment, row.request_sha256, row.request_bytes)
+            != (resumed.first_assignment, resumed.first_request_sha256, resumed.first_request_bytes)
+        ):
+            raise PackError(
+                "Continuation after cancellation did not start at the approved request."
+            )
         by_id[row.assignment].append(row)
         last = position
     results = []
@@ -470,9 +536,15 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         history: list[Turn] = []
         evidence: list[ReplyEvidence] = []
         invoices: list[Generation] = []
-        for offset, row in enumerate(turns):
+        for row in turns:
             active = segment if segment is not None and row.seq > segment.prior_requests else None
-            if env.frame.terminal or offset >= a.action_cap or not _fits(billed, launch, active):
+            if resumed is not None and row.seq > resumed.prior_requests:
+                active = resumed
+            if (
+                env.frame.terminal
+                or len(history) >= a.action_cap
+                or not _fits(billed, launch, active)
+            ):
                 raise PackError("Follow-up reservation exceeds the approved horizon or spend.")
             body = _body(plan, cell, env, history)
             if (row.request_sha256, row.request_bytes, row.reserved_usd) != (
@@ -481,6 +553,23 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
                 str(REQUEST_RESERVE_USD),
             ):
                 raise PackError("Follow-up request or reservation differs from independent replay.")
+            if cancellation is not None and row.seq == cancellation.segment.prior_requests:
+                if (
+                    row.response is not None
+                    or row.settlement is not None
+                    or row.request_sha256 != cancellation.segment.first_request_sha256
+                    or row.request_bytes != cancellation.segment.first_request_bytes
+                ):
+                    raise PackError("The cancelled reservation differs from the preserved attempt.")
+                invoice = cancellation.cancelled_receipt
+                validate_settlement(invoice.meter, invoice)
+                _validate_meter(invoice.meter, seen)
+                invoices.append(invoice)
+                billed += invoice.meter.cost_usd
+                if billed != cancellation.segment.prior_spend_usd:
+                    raise PackError("Cancelled-attempt cost does not match continuation spend.")
+                seen.add(invoice.meter.generation)
+                continue
             response = Completion.model_validate_json(row.response) if row.response else None
             if response is not None:
                 _validate_response(response, seen)
@@ -522,6 +611,8 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         )
     usage = _usage(len(rows), totals)
     held = REQUEST_RESERVE_USD * (usage.reserved - usage.settled)
+    if resumed is not None:
+        segment = resumed
     baseline = segment.preflight if segment is not None else launch.preflight
     prior = segment.prior_spend_usd if segment is not None else Decimal(0)
     delta = (
