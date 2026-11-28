@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0",
+  "protocol_id": "policyshift-pilot-v4",
+  "dataset_sha256": "ffe82a1284cc290ab852d5941be74752638c3920595587b71667695ae94e6024",
+  "model_slots": 3,
+  "repetitions": 3,
+  "smoke_scenario": "field_minimisation",
+  "temperature": 0,
+  "top_p": 1,
+  "provider_seed": null,
+  "max_input_tokens_per_call": 1048576,
+  "max_output_tokens_per_call": 2048,
+  "request_timeout_seconds": 60,
+  "provider_retries": 0
+}

@@ -27,11 +27,12 @@ from policyshift.smoke.kimi_transport import (
     CAP_USD,
     REQUEST_RESERVE_USD,
     OpenRouter,
+    ProviderHTTPFailure,
     usage_from,
 )
 from policyshift.workflow import WorkflowSpec
 from policyshift.workflow_oracle import evaluate_workflow
-from policyshift.workflow_runtime import WorkflowObservation, WorkflowSimulator
+from policyshift.workflow_runtime import WorkflowObservation, WorkflowResult, WorkflowSimulator
 
 PILOT_SHA256 = "9d841280f2e0c0b35db757232b540502027eb56baf59151e7b304e3ee273a7f8"
 BINDING_SHA256 = "7c07d146ee48745bfbe03fc4e2415cb3c10de945273982c3cddaf9e7c288dc6d"
@@ -50,6 +51,14 @@ class ActionWire(Protocol):
     def decode_action(
         self, response: dict[str, object]
     ) -> tuple[dict[str, JsonValue], dict[str, JsonValue] | None]: ...
+
+
+class EpisodeContext(Protocol):
+    def request_body(self, observation: WorkflowObservation) -> bytes: ...
+
+    def record(
+        self, observation: WorkflowObservation, action: dict[str, JsonValue], result: WorkflowResult
+    ) -> None: ...
 
 
 def scope(
@@ -83,25 +92,35 @@ def replay(
     journal: Path,
     *,
     render: Callable[[WorkflowObservation], bytes] = kimi.request_body,
+    make_context: Callable[[], EpisodeContext] | None = None,
 ) -> dict[str, dict[str, JsonValue]]:
     simulators: dict[str, WorkflowSimulator] = {}
+    contexts: dict[str, EpisodeContext] = {}
     for task in cohort:
         sim = WorkflowSimulator(trajectory_source="qa_fixture")
         sim.reset(task.spec)
         simulators[task.assignment_id] = sim
+        if make_context is not None:
+            contexts[task.assignment_id] = make_context()
     for line in journal.read_bytes().splitlines():
         row = loads(line, object_pairs_hook=unique_json_keys)
         if row["event"] != "action_observed":
             continue
         sim = simulators[row["assignment_id"]]
         obs = sim.observe()
+        context = contexts.get(row["assignment_id"])
+        render_turn = render if context is None else context.request_body
         if (
             obs.terminal_status is not None
             or obs.policy_version != row["policy_version"]
-            or sha256(render(obs)).hexdigest() != row["request_sha256"]
-            or sim.step(row["action"]).result.code != row["result_code"]
+            or sha256(render_turn(obs)).hexdigest() != row["request_sha256"]
         ):
             raise CollectionBlocked("saved_action_replay_mismatch")
+        step = sim.step(row["action"])
+        if step.result.code != row["result_code"]:
+            raise CollectionBlocked("saved_action_replay_mismatch")
+        if context is not None:
+            context.record(obs, row["action"], step.result)
     return {
         assignment_id: outcome(sim)
         for assignment_id, sim in simulators.items()
@@ -119,9 +138,12 @@ def collect(
     wire: ActionWire | None = None,
     binding_sha256: str = BINDING_SHA256,
     approved_wire_sha256: str | None = None,
+    make_context: Callable[[], EpisodeContext] | None = None,
 ) -> dict[str, JsonValue]:
     if wire is not None and source == "openrouter" and approved_wire_sha256 != binding_sha256:
         raise CollectionBlocked("revised_wire_only_available_offline")
+    if make_context is not None and (source != "offline_fixture" or wire is None):
+        raise CollectionBlocked("episode_context_requires_offline_wire")
     render = kimi.request_body if wire is None else wire.request_body
     output.mkdir(parents=True)
     journal = output / "turns.jsonl"
@@ -148,6 +170,8 @@ def collect(
             # The unchanged simulator provenance stays internal. The journal records the source.
             simulator = WorkflowSimulator(trajectory_source="qa_fixture")
             obs = simulator.reset(task.spec)
+            context = None if make_context is None else make_context()
+            render_turn = render if context is None else context.request_body
             while obs.terminal_status is None:
                 try:
                     if (
@@ -155,7 +179,7 @@ def collect(
                         or observed_cost + REQUEST_RESERVE_USD > available_usd
                     ):
                         raise CollectionBlocked("budget_or_request_limit_reached")
-                    body = render(obs)
+                    body = render_turn(obs)
                 except CollectionBlocked as exc:
                     failure = str(exc)
                     row["status"] = "admission_blocked"
@@ -210,9 +234,13 @@ def collect(
                 except CollectionBlocked as exc:
                     failure = str(exc)
                     row["status"] = "provider_failed"
+                    if isinstance(exc, ProviderHTTPFailure):
+                        event["provider_error"] = exc.evidence
                     _record(stream, event="request_failed", reason=failure, **event)
                     break
                 step = simulator.step(action)
+                if context is not None:
+                    context.record(obs, action, step.result)
                 if diagnostic is not None:
                     event["action_diagnostic"] = diagnostic
                 _record(
@@ -234,7 +262,7 @@ def collect(
                 if not scored["score_valid"]:
                     failure = "oracle_integrity_failure"
     try:
-        replayed = replay(cohort, journal, render=render)
+        replayed = replay(cohort, journal, render=render, make_context=make_context)
         if replayed != {
             str(row["assignment_id"]): row["evaluation"] for row in outcomes if "evaluation" in row
         }:

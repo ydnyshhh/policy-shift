@@ -2,7 +2,9 @@
 
 from concurrent.futures import Future
 from dataclasses import dataclass
+from datetime import UTC
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from json import loads
 from re import fullmatch
@@ -10,12 +12,15 @@ from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from pydantic import JsonValue
+
 from policyshift.core import unique_json_keys
 from policyshift.smoke import kimi
 from policyshift.smoke.collector import TIMEOUT_SECONDS, CollectionBlocked
 
 BASE_URL = "https://openrouter.ai/api/v1"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_ERROR_BYTES = 16 * 1024
 MICROS = Decimal(1_000_000)
 PROMPT_PRICE = Decimal(str(kimi.PROMPT_USD_PER_MILLION))
 COMPLETION_PRICE = Decimal(str(kimi.COMPLETION_USD_PER_MILLION))
@@ -56,6 +61,60 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
+class ProviderHTTPFailure(CollectionBlocked):
+    def __init__(self, status: int, evidence: dict[str, JsonValue]) -> None:
+        super().__init__(f"openrouter_http_{status}")
+        self.evidence = evidence
+
+
+def _http_failure(error: HTTPError) -> ProviderHTTPFailure:
+    evidence: dict[str, JsonValue] = {"status": error.code}
+    try:
+        if error.code in (402, 429):
+            headers = error.headers
+            retry = headers.get("Retry-After", "")
+            if isinstance(retry, str) and fullmatch(r"[0-9]{1,9}", retry):
+                evidence["retry_after_seconds"] = int(retry)
+            elif isinstance(retry, str) and len(retry) < 64:
+                try:
+                    when = parsedate_to_datetime(retry)
+                    if when.tzinfo is not None:
+                        evidence["retry_after_utc"] = when.astimezone(UTC).isoformat()
+                except (ValueError, OverflowError):
+                    pass
+            reset = headers.get("X-RateLimit-Reset", "")
+            if isinstance(reset, str) and fullmatch(r"[0-9]{13}", reset):
+                evidence["rate_limit_reset_epoch_ms"] = int(reset)
+            request_id = headers.get("X-Request-ID", "")
+            if isinstance(request_id, str) and fullmatch(
+                r"req-[0-9]{8,16}-[A-Za-z0-9_-]{1,80}", request_id
+            ):
+                evidence["request_id"] = request_id
+            body = error.read(MAX_ERROR_BYTES + 1)
+            if len(body) <= MAX_ERROR_BYTES:
+                payload = loads(body, object_pairs_hook=unique_json_keys)
+                detail = payload.get("error") if isinstance(payload, dict) else None
+                metadata = detail.get("metadata") if isinstance(detail, dict) else None
+                if isinstance(metadata, dict):
+                    source = metadata.get("limit_source")
+                    if source in (
+                        "openrouter_free_tier_per_minute",
+                        "openrouter_free_tier_daily",
+                        "upstream_provider_shared_pool",
+                        "openrouter_in_flight_budget",
+                        "openrouter_key_limit",
+                        "openrouter_credits",
+                    ):
+                        evidence["limit_source"] = source
+                    if metadata.get("provider_name") == kimi.PROVIDER:
+                        evidence["provider_name"] = kimi.PROVIDER
+    except (HTTPException, OSError, ValueError, RecursionError):
+        pass
+    finally:
+        error.close()
+    return ProviderHTTPFailure(error.code, evidence)
+
+
 class OpenRouter:
     def __init__(self, key: str) -> None:
         if not key or any(char.isspace() for char in key):
@@ -85,8 +144,7 @@ class OpenRouter:
                     raise CollectionBlocked("invalid_provider_envelope")
                 result.set_result(payload)
             except HTTPError as exc:
-                exc.close()
-                result.set_exception(CollectionBlocked(f"openrouter_http_{exc.code}"))
+                result.set_exception(_http_failure(exc))
             except TimeoutError:
                 result.set_exception(CollectionBlocked("provider_timeout"))
             except (OSError, HTTPException, URLError, ValueError, RecursionError) as exc:
