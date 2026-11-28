@@ -1,5 +1,6 @@
 import random
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -8,6 +9,7 @@ from policyshift.dataset import Selection, build_dataset
 from policyshift.generation import VARIANTS, compile_registered
 from policyshift.replay import replay_episode
 from policyshift.runtime import Simulator
+from policyshift.workflow import TaskSpec
 
 
 @settings(max_examples=6)
@@ -29,6 +31,11 @@ def test_permuting_requested_variants_preserves_pair_and_pack(order: list[str]) 
     assert specs[1].events[0] == specs[2].events[0]
 
 
+@pytest.fixture(scope="module")
+def generated_specs() -> tuple[TaskSpec, ...]:
+    return build_dataset(Selection()).specs
+
+
 @settings(max_examples=24)
 @given(
     index=st.integers(min_value=0, max_value=2),
@@ -36,9 +43,10 @@ def test_permuting_requested_variants_preserves_pair_and_pack(order: list[str]) 
         st.sampled_from(["status", "read", "write", "observe", "malformed"]), max_size=14
     ),
 )
-def test_generated_tasks_reset_and_replay_varied_histories(index: int, history: list[str]) -> None:
-    pack = build_dataset(Selection())
-    spec = pack.specs[index]
+def test_generated_tasks_reset_and_replay_varied_histories(
+    generated_specs: tuple[TaskSpec, ...], index: int, history: list[str]
+) -> None:
+    spec = generated_specs[index]
     initial_hash = sha256_json(spec.base.model_dump(mode="json"))
     simulator = Simulator(trajectory_source="qa_fixture")
     fresh = simulator.reset(spec)

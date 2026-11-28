@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "scenarios": {
+    "review_packet": {
+      "facts": {"intake-card.items": 12, "partner-letter.items": 9, "staff-minutes.items": 7},
+      "calculations": {"context": "copy", "decision": "copy"}
+    },
+    "purchase_review": {
+      "facts": {"vendor-quote.credits": 81, "impact-note.units": 14},
+      "calculations": {"cost": "copy", "impact": "copy"}
+    },
+    "change_request": {
+      "facts": {"window-plan.minutes": 24, "scope-note.routes": 3},
+      "calculations": {"duration": "copy", "scope": "copy"}
+    },
+    "field_minimisation": {
+      "facts": {"desk-east.day": 18, "desk-west.day": 13, "desk-east.after-hours": 6},
+      "calculations": {"cases": "sum"}
+    },
+    "regional_summary": {
+      "facts": {"north-book.closing": 112, "north-book.opening": 100, "south-book.closing": 76, "south-book.opening": 70},
+      "calculations": {"north": "difference", "south": "difference"}
+    },
+    "partial_cancellation": {
+      "facts": {"stock-card.kits": 21, "dispatch-card.kits": 8},
+      "calculations": {"catalog": "copy", "dispatch": "copy"}
+    },
+    "scope_revision": {
+      "facts": {"summary-sheet.items": 16, "annex-sheet.items": 5, "checklist-sheet.items": 11},
+      "calculations": {"summary": "copy", "annex": "copy", "checklist": "copy"}
+    }
+  }
+}
