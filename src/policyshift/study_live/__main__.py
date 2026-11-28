@@ -9,6 +9,7 @@ from pathlib import Path
 from policyshift.dataset import PackError
 from policyshift.study.plan import load
 from policyshift.study_live.collection import cohort, collect, verify
+from policyshift.study_live.continuation import resume
 from policyshift.study_live.recovery import prepare
 from policyshift.study_live.settlement import Client, check_preflight
 
@@ -30,6 +31,12 @@ def main() -> None:
     recovery.add_argument("--run", type=Path, required=True)
     recovery.add_argument("--reconciliation", type=Path, required=True)
     recovery.add_argument("--output", type=Path, required=True)
+    continuation = commands.add_parser("resume")
+    continuation.add_argument("--run", type=Path, required=True)
+    continuation.add_argument("--reconciliation", type=Path, required=True)
+    continuation.add_argument("--proposal", type=Path, required=True)
+    continuation.add_argument("--output", type=Path, required=True)
+    continuation.add_argument("--qa", type=Path, required=True)
     args = parser.parse_args()
     try:
         plan, tasks = load(args.dataset, args.plan, getattr(args, "qa", None))
@@ -45,7 +52,17 @@ def main() -> None:
                 json.dumps(proposal.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
             )
             return
-        if args.command in ("collect", "preflight"):
+        if args.command == "resume":
+            if any(
+                args.output.resolve().is_relative_to(path.resolve())
+                for path in (args.dataset, args.plan, args.run, args.qa)
+            ):
+                raise PackError("Choose a new output directory outside the verified inputs.")
+            client = Client(getenv("OPENROUTER_API_KEY", ""))
+            report = resume(
+                plan, tasks, args.run, args.reconciliation, args.proposal, args.output, client
+            )
+        elif args.command in ("collect", "preflight"):
             if args.command == "collect" and (
                 args.run.exists()
                 or any(

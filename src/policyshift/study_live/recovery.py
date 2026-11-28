@@ -1,7 +1,8 @@
 """Reconcile delayed settlement and prepare the next turn entirely offline."""
 
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
@@ -12,18 +13,19 @@ from policyshift.core import Contract
 from policyshift.dataset import Digest, PackError, _json_line, _read, _reject_alias, _write_tree
 from policyshift.department_report import Variant
 from policyshift.procedural.spec import digest
-from policyshift.runner.environment import Environment, Task
+from policyshift.runner.environment import Task
 from policyshift.runner.plan import read_json
 from policyshift.smoke.kimi_transport import REQUEST_RESERVE_USD
-from policyshift.study.harness import Turn, public_frame
+from policyshift.study.harness import public_frame
 from policyshift.study.plan import Arm, Plan
 from policyshift.study_live.collection import (
     Ending,
     Launch,
-    _apply,
+    Report,
     _body,
     _encode,
     _read_journal,
+    _restore,
     cohort,
 )
 from policyshift.study_live.settlement import (
@@ -92,9 +94,25 @@ class Proposal(Contract):
 def prepare(
     plan: Plan, tasks: dict[str, Task], run: Path, reconciliation: Path, output: Path
 ) -> Proposal:
-    _reject_alias(run)
     if output.resolve().is_relative_to(run.resolve()):
         raise PackError("Choose an output directory outside the original run.")
+    with recovered(plan, tasks, run, reconciliation) as (proposal, report, _):
+        files = {
+            "proposal.json": _json_line(proposal.model_dump(mode="json")),
+            "reconciled-summary.json": _json_line(report.model_dump(mode="json")),
+        }
+        files["SHA256SUMS"] = "".join(
+            f"{digest(body)}  {filename}\n" for filename, body in sorted(files.items())
+        ).encode()
+        _write_tree(output, files)
+    return proposal
+
+
+@contextmanager
+def recovered(
+    plan: Plan, tasks: dict[str, Task], run: Path, reconciliation: Path
+) -> Iterator[tuple[Proposal, Report, sqlite3.Connection]]:
+    _reject_alias(run)
     journal = run / "commissioning.sqlite3"
     journal_sha = digest(_read(journal))
     receipt_raw = read_json(reconciliation)
@@ -172,37 +190,30 @@ def prepare(
         first = (
             _next_request(copy, plan, tasks, work[0], report.requests_reserved) if work else None
         )
-    if digest(_read(journal)) != journal_sha:
-        raise PackError("Original journal changed during read-only recovery.")
-    remaining = CAP - report.settled_usd
-    proposal = Proposal(
-        frozen_plan_sha256=plan.sha256,
-        original_journal_sha256=journal_sha,
-        reconciliation_sha256=digest(receipt_raw),
-        original_requests=report.requests_reserved,
-        reconciled_request=receipt.request,
-        previous_verified_spend_usd=report.settled_usd,
-        cumulative_cap_usd=CAP,
-        maximum_additional_spend_usd=remaining,
-        last_verified_key_remaining_usd=receipt.key_remaining_usd,
-        per_request_reservation_usd=REQUEST_RESERVE_USD,
-        first_reservation_fits_recorded_budget=(
-            first is not None and REQUEST_RESERVE_USD <= min(remaining, receipt.key_remaining_usd)
-        ),
-        settlement_retry_window_seconds=SETTLEMENT_RETRY_WINDOW_SECONDS,
-        maximum_additional_requests=sum(item.actions_remaining for item in work),
-        work=work,
-        next_request=first,
-    )
-    files = {
-        "proposal.json": _json_line(proposal.model_dump(mode="json")),
-        "reconciled-summary.json": _json_line(report.model_dump(mode="json")),
-    }
-    files["SHA256SUMS"] = "".join(
-        f"{digest(body)}  {filename}\n" for filename, body in sorted(files.items())
-    ).encode()
-    _write_tree(output, files)
-    return proposal
+        if digest(_read(journal)) != journal_sha:
+            raise PackError("Original journal changed during read-only recovery.")
+        remaining = CAP - report.settled_usd
+        proposal = Proposal(
+            frozen_plan_sha256=plan.sha256,
+            original_journal_sha256=journal_sha,
+            reconciliation_sha256=digest(receipt_raw),
+            original_requests=report.requests_reserved,
+            reconciled_request=receipt.request,
+            previous_verified_spend_usd=report.settled_usd,
+            cumulative_cap_usd=CAP,
+            maximum_additional_spend_usd=remaining,
+            last_verified_key_remaining_usd=receipt.key_remaining_usd,
+            per_request_reservation_usd=REQUEST_RESERVE_USD,
+            first_reservation_fits_recorded_budget=(
+                first is not None
+                and REQUEST_RESERVE_USD <= min(remaining, receipt.key_remaining_usd)
+            ),
+            settlement_retry_window_seconds=SETTLEMENT_RETRY_WINDOW_SECONDS,
+            maximum_additional_requests=sum(item.actions_remaining for item in work),
+            work=work,
+            next_request=first,
+        )
+        yield proposal, report, copy
 
 
 def _next_request(
@@ -215,12 +226,9 @@ def _next_request(
     cell = next(cell for cell in cohort(plan) if cell.assignment.id == pending.assignment_id)
     (raw_launch,) = conn.execute("SELECT body FROM launch").fetchone()
     launch = Launch.model_validate_json(raw_launch)
-    env = Environment(tasks[cell.assignment.task_id], launch.run_id)
-    history: list[Turn] = []
-    for (raw_response,) in conn.execute(
-        "SELECT response FROM turn WHERE assignment = ? ORDER BY seq", (pending.assignment_id,)
-    ):
-        _apply(env, history, Completion.model_validate_json(raw_response))
+    env, history = _restore(
+        conn, tasks[cell.assignment.task_id], launch.run_id, pending.assignment_id
+    )
     if (
         env.frame.terminal
         or pending.actions_remaining <= 0

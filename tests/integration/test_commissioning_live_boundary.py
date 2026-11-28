@@ -7,9 +7,11 @@ import pytest
 from test_controlled_study import design, task_pack  # noqa: F401
 
 from policyshift.dataset import PackError, _json_line
+from policyshift.procedural.spec import digest
 from policyshift.smoke.collector import CollectionBlocked
 from policyshift.smoke.kimi_transport import REQUEST_RESERVE_USD, ProviderHTTPFailure
 from policyshift.study_live import collection, settlement
+from policyshift.study_live.continuation import resume
 from policyshift.study_live.recovery import prepare
 from policyshift.study_live.settlement import (
     Client,
@@ -304,6 +306,56 @@ def test_delayed_receipt_prepares_exact_next_turn_without_mutating_original(
     assert collection.verify(plan, tasks, root) == original
     with pytest.raises(PackError, match="outside the original run"):
         prepare(plan, tasks, root, receipt, root / "bad-output")
+
+    proposed = output / "proposal.json"
+    monkeypatch.setattr(collection, "APPROVED_CONTINUATION", digest(proposed.read_bytes()))
+    monkeypatch.setattr(collection, "sleep", lambda _: None)
+    destination = tmp_path / "linked"
+
+    class Linked(FakeClient):
+        def __init__(self):
+            super().__init__(destination)
+            self.dispatches = 1
+            self.checked = []
+            self.available = Decimal(0)
+
+        def verify_route(self, *, structured_outputs=False):
+            assert structured_outputs
+            self.checked.append("route")
+
+        def dispatch(self, plan, body):
+            if self.dispatches == 1:
+                assert self.checked == ["route", "generation", "balance"]
+                assert digest(body) == proposal.next_request.sha256
+            return super().dispatch(plan, body)
+
+        def generation(self, generation_id):
+            if generation_id == "gen-fixture-1":
+                self.checked.append("generation")
+                return generation_from(generation(generation_id))
+            return super().generation(generation_id)
+
+        def key_usage(self):
+            self.checked.append("balance")
+            return Decimal(5) + COST * self.settlements, Decimal(0), self.available
+
+    linked = Linked()
+    with pytest.raises(CollectionBlocked, match="budget_guard"):
+        resume(plan, tasks, root, receipt, proposed, destination, linked)
+    assert linked.dispatches == 1 and not destination.exists()
+    linked.available = Decimal(45)
+    linked.checked.clear()
+    report = resume(plan, tasks, root, receipt, proposed, destination, linked)
+    assert report == collection.verify(plan, tasks, destination)
+    assert report.requests_reserved == 9 + int(not terminal_response)
+    assert report.settled_usd == report.account_delta_usd == COST * report.requests_reserved
+    assert report.account_reconciled and not report.held_usd
+    assert sum(group.score_valid for group in report.by_arm.values()) == 9
+    assert linked.dispatches == report.requests_reserved
+    assert {path.name: path.read_bytes() for path in root.iterdir()} == original_artifacts
+    with pytest.raises(PackError, match="new continuation directory"):
+        resume(plan, tasks, root, receipt, proposed, destination, linked)
+    assert linked.dispatches == report.requests_reserved
 
     receipt.write_bytes(_json_line({**proof, "key_usage_usd": "1"}))
     with pytest.raises(PackError, match="verified charges"):
