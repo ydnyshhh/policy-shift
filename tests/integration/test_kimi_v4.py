@@ -10,6 +10,7 @@ from policyshift.generation import compile_registered
 from policyshift.smoke import kimi, kimi_live, kimi_v3, kimi_v4
 from policyshift.smoke.collector import CollectionBlocked, SmokeTask
 from policyshift.smoke.kimi_transport import CAP_USD, OpenRouter
+from policyshift.smoke.kimi_v4_live import paced_sender
 from policyshift.workflow_runtime import WorkflowSimulator
 
 
@@ -26,6 +27,27 @@ def public_data(body):
     assert request["response_format"]["json_schema"]["schema"] == kimi_v3.response_schema()
     assert len(body) <= kimi.MAX_BODY_BYTES
     return json.loads(request["messages"][1]["content"])
+
+
+def test_pacing_spaces_request_starts_without_waiting_after_slow_responses():
+    now = 0.0
+    starts = []
+    durations = iter([1.0, 5.0, 0.0, 1.0])
+
+    def wait(seconds):
+        nonlocal now
+        now += seconds
+
+    def send(body):
+        nonlocal now
+        starts.append(now)
+        now += next(durations)
+        return {"fixture": body}
+
+    paced = paced_sender(send, clock=lambda: now, wait=wait)
+    for _ in range(4):
+        assert paced(b"fixture") == {"fixture": b"fixture"}
+    assert starts == [0.0, 4.0, 9.0, 13.0]
 
 
 @pytest.mark.parametrize("index", [1, 2])

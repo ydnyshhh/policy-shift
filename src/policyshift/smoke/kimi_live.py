@@ -139,10 +139,13 @@ def collect(
     binding_sha256: str = BINDING_SHA256,
     approved_wire_sha256: str | None = None,
     make_context: Callable[[], EpisodeContext] | None = None,
+    approved_context_sha256: str | None = None,
 ) -> dict[str, JsonValue]:
     if wire is not None and source == "openrouter" and approved_wire_sha256 != binding_sha256:
         raise CollectionBlocked("revised_wire_only_available_offline")
-    if make_context is not None and (source != "offline_fixture" or wire is None):
+    if make_context is not None and (
+        wire is None or (source == "openrouter" and approved_context_sha256 != binding_sha256)
+    ):
         raise CollectionBlocked("episode_context_requires_offline_wire")
     render = kimi.request_body if wire is None else wire.request_body
     output.mkdir(parents=True)
