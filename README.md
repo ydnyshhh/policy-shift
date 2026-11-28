@@ -62,6 +62,8 @@ The procedural-v2 development pack adds five seeds for each of the eight scenari
 
 The unified offline runner freezes a QA-qualified assignment plan, collects through a deterministic mock provider, and independently replays the durable run journal. [Offline runner and analysis](docs/milestones/M13.md)
 
+The controlled study freezes and checks three harness conditions on identical matched task sets. [M14 offline study plan and evidence](docs/milestones/M14.md)
+
 ## Qualify the draft and prepare a reviewer bundle
 
 ```console
