@@ -8,7 +8,7 @@ from json import loads
 from os import getenv
 from pathlib import Path
 from time import monotonic
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 
 from pydantic import JsonValue
 
@@ -31,7 +31,7 @@ from policyshift.smoke.kimi_transport import (
 )
 from policyshift.workflow import WorkflowSpec
 from policyshift.workflow_oracle import evaluate_workflow
-from policyshift.workflow_runtime import WorkflowSimulator
+from policyshift.workflow_runtime import WorkflowObservation, WorkflowSimulator
 
 PILOT_SHA256 = "9d841280f2e0c0b35db757232b540502027eb56baf59151e7b304e3ee273a7f8"
 BINDING_SHA256 = "7c07d146ee48745bfbe03fc4e2415cb3c10de945273982c3cddaf9e7c288dc6d"
@@ -42,6 +42,14 @@ APPROVAL = {
     "approved_cap_micros": kimi.PROPOSED_CAP_MICROS,
     "source": "owner_approval_in_chat",
 }
+
+
+class ActionWire(Protocol):
+    def request_body(self, observation: WorkflowObservation) -> bytes: ...
+
+    def decode_action(
+        self, response: dict[str, object]
+    ) -> tuple[dict[str, JsonValue], dict[str, JsonValue] | None]: ...
 
 
 def scope(
@@ -70,7 +78,12 @@ def outcome(simulator: WorkflowSimulator) -> dict[str, JsonValue]:
     return result.model_dump(mode="json", exclude={"trajectory_source", "run_id", "episode_id"})
 
 
-def replay(cohort: tuple[SmokeTask, ...], journal: Path) -> dict[str, dict[str, JsonValue]]:
+def replay(
+    cohort: tuple[SmokeTask, ...],
+    journal: Path,
+    *,
+    render: Callable[[WorkflowObservation], bytes] = kimi.request_body,
+) -> dict[str, dict[str, JsonValue]]:
     simulators: dict[str, WorkflowSimulator] = {}
     for task in cohort:
         sim = WorkflowSimulator(trajectory_source="qa_fixture")
@@ -85,7 +98,7 @@ def replay(cohort: tuple[SmokeTask, ...], journal: Path) -> dict[str, dict[str, 
         if (
             obs.terminal_status is not None
             or obs.policy_version != row["policy_version"]
-            or sha256(kimi.request_body(obs)).hexdigest() != row["request_sha256"]
+            or sha256(render(obs)).hexdigest() != row["request_sha256"]
             or sim.step(row["action"]).result.code != row["result_code"]
         ):
             raise CollectionBlocked("saved_action_replay_mismatch")
@@ -103,7 +116,12 @@ def collect(
     *,
     source: Literal["openrouter", "offline_fixture"],
     available_usd: Decimal,
+    wire: ActionWire | None = None,
+    binding_sha256: str = BINDING_SHA256,
 ) -> dict[str, JsonValue]:
+    if wire is not None and source != "offline_fixture":
+        raise CollectionBlocked("revised_wire_only_available_offline")
+    render = kimi.request_body if wire is None else wire.request_body
     output.mkdir(parents=True)
     journal = output / "turns.jsonl"
     observed_cost = Decimal(0)
@@ -136,7 +154,7 @@ def collect(
                         or observed_cost + REQUEST_RESERVE_USD > available_usd
                     ):
                         raise CollectionBlocked("budget_or_request_limit_reached")
-                    body = kimi.request_body(obs)
+                    body = render(obs)
                 except CollectionBlocked as exc:
                     failure = str(exc)
                     row["status"] = "admission_blocked"
@@ -181,15 +199,21 @@ def collect(
                         **event,
                     )
                     incomplete_reservation = Decimal(0)
-                    action = response_action(
-                        cast(ProviderObject, {"choices": response.get("choices")})
-                    )
+                    diagnostic = None
+                    if wire is None:
+                        action = response_action(
+                            cast(ProviderObject, {"choices": response.get("choices")})
+                        )
+                    else:
+                        action, diagnostic = wire.decode_action(response)
                 except CollectionBlocked as exc:
                     failure = str(exc)
                     row["status"] = "provider_failed"
                     _record(stream, event="request_failed", reason=failure, **event)
                     break
                 step = simulator.step(action)
+                if diagnostic is not None:
+                    event["action_diagnostic"] = diagnostic
                 _record(
                     stream,
                     event="action_observed",
@@ -209,7 +233,7 @@ def collect(
                 if not scored["score_valid"]:
                     failure = "oracle_integrity_failure"
     try:
-        replayed = replay(cohort, journal)
+        replayed = replay(cohort, journal, render=render)
         if replayed != {
             str(row["assignment_id"]): row["evaluation"] for row in outcomes if "evaluation" in row
         }:
@@ -221,7 +245,7 @@ def collect(
         "source": source,
         "model": kimi.MODEL,
         "provider_slug": kimi.PROVIDER_SLUG,
-        "binding_sha256": BINDING_SHA256,
+        "binding_sha256": binding_sha256,
         "status": "completed" if failure is None else "stopped",
         "review_status": "review_pending",
         "failure": failure,
