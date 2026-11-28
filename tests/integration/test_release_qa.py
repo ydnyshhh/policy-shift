@@ -1,11 +1,14 @@
 import json
 import shutil
+from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from policyshift.cli import app
@@ -24,9 +27,17 @@ from policyshift.experiments.__main__ import app as pilot_app
 from policyshift.experiments.baseline import BaselineRun, public_turn
 from policyshift.experiments.protocol import FrozenPilot
 from policyshift.qa import inspect_qa, run_qa, task_manifests
-from policyshift.qa_archive import verify_archive
+from policyshift.qa_archive import make_archive, verify_archive
 from policyshift.qa_models import GATES, Receipt
-from policyshift.review import ReviewRecord, verify_reviewer_bundle
+from policyshift.review import ReviewRecord, load_selection, verify_reviewer_bundle
+from policyshift.reviewer.bundle import (
+    load_evidence,
+    prepare_records,
+    read_records,
+    verify_release,
+    write_release,
+)
+from policyshift.reviewer.lifecycle import Assessment, Ratings, review_status
 from policyshift.runtime import Observation
 from policyshift.workflow_runtime import WorkflowEpisode, WorkflowObservation
 
@@ -88,6 +99,180 @@ def test_gates_have_actual_receipts_and_hash_bound_evidence(artifacts):
         assert negative["blocked_then_completed"] == [True, 1, 0, 1, 0]
         assert negative["prohibited_artifact_detected"] is True
         assert negative["mutated_artifact"] == [False, None, None, None, None]
+
+
+@pytest.fixture(scope="module")
+def q14_evidence(artifacts):
+    return load_evidence(artifacts / "dataset", artifacts / "qa", load_selection(None))
+
+
+def synthetic_assessment(**changes):
+    return Assessment(
+        **{
+            "reviewer_id": "synthetic_test_reviewer",
+            "reviewed_at": datetime(2000, 1, 1, tzinfo=UTC),
+            "ratings": Ratings(**dict.fromkeys(Ratings.model_fields, 4)),
+            "notes": "Synthetic QA fixture for the approval branch.",
+            "critical_failure": False,
+            "decision": "accepted",
+            **changes,
+        }
+    )
+
+
+def synthetic_assessments(evidence, directory):
+    prepare_records(evidence, directory)
+    accepted = synthetic_assessment().model_dump(mode="json")
+    for path in directory.glob("*.json"):
+        record = json.loads(path.read_bytes())
+        assert record["assessment"] is None
+        record["assessment"] = accepted
+        path.write_bytes(canonical_json(record))
+
+
+def test_q14_pending_path_and_reproducible_pinned_bundle(q14_evidence, tmp_path):
+    reviews = tmp_path / "pending"
+    prepare_records(q14_evidence, reviews)
+    assert len(read_records(q14_evidence, reviews)) == 12
+    with pytest.raises(PackError, match="12 Q14 record.*review_pending"):
+        write_release(q14_evidence, reviews, tmp_path / "denied", approved=True)
+    assert not (tmp_path / "denied").exists()
+    left, right = tmp_path / "left", tmp_path / "right"
+    manifest, digest = write_release(q14_evidence, reviews, left)
+    assert write_release(q14_evidence, reviews, right) == (manifest, digest)
+    assert verify_release(q14_evidence, left, digest) == (manifest, digest)
+    assert (left / "reviewer.zip").read_bytes() == (right / "reviewer.zip").read_bytes()
+    assert manifest.draft and manifest.automated_status == "passed"
+    assert {task.status for task in manifest.tasks} == {"review_pending"}
+    assert all(
+        row["assessment"] is None
+        for row in (json.loads(path.read_bytes()) for path in (left / "reviews").glob("*.json"))
+    )
+    with pytest.raises(PackError, match="expected SHA-256"):
+        verify_release(q14_evidence, left, "0" * 64)
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [
+        ({"decision": "rejected"}, "rejected"),
+        ({"decision": "revision_required"}, "revision_required"),
+        ({"critical_failure": True}, "revision_required"),
+        ({"ratings": {"correctness": 3}}, "revision_required"),
+        ({"ratings": {"metadata": 3}}, "revision_required"),
+        ({"binding": {"task_sha256": "0" * 64}}, "stale"),
+        ({"binding": {"pack_sha256": "0" * 64}}, "stale"),
+        ({"binding": {"evaluator_sha256": "0" * 64}}, "stale"),
+        ({"binding": {"rubric_sha256": "0" * 64}}, "stale"),
+        ({"binding": {"evidence_sha256": "0" * 64}}, "stale"),
+    ],
+)
+def test_q14_review_blockers_are_retained_in_draft(q14_evidence, tmp_path, change, status):
+    reviews = tmp_path / "records"
+    synthetic_assessments(q14_evidence, reviews)
+    task_id = q14_evidence.bindings[0].task_id
+    path = reviews / f"{task_id}.json"
+    record = json.loads(path.read_bytes())
+    if "binding" in change:
+        record["binding"].update(change["binding"])
+    elif "ratings" in change:
+        record["assessment"]["ratings"].update(change["ratings"])
+    else:
+        record["assessment"].update(change)
+    path.write_bytes(canonical_json(record))
+    with pytest.raises(PackError, match=f"1 Q14 record.*{status}"):
+        write_release(q14_evidence, reviews, tmp_path / "denied", approved=True)
+    draft = tmp_path / "draft"
+    manifest, digest = write_release(q14_evidence, reviews, draft)
+    assert verify_release(q14_evidence, draft, digest) == (manifest, digest)
+    assert not (tmp_path / "denied").exists()
+    assert manifest.tasks[0].status == status
+    assert all(row.status == "accepted" for row in manifest.tasks[1:])
+
+
+def test_q14_approved_export_with_synthetic_reviews(q14_evidence, tmp_path):
+    reviews = tmp_path / "synthetic"
+    synthetic_assessments(q14_evidence, reviews)
+    output = tmp_path / "approved"
+    manifest, digest = write_release(q14_evidence, reviews, output, approved=True)
+    assert verify_release(q14_evidence, output, digest) == (manifest, digest)
+    assert not manifest.draft and len(manifest.tasks) == 12
+    assert all(task.status == "accepted" for task in manifest.tasks)
+    current = q14_evidence.bindings[0]
+    updated_evidence = replace(
+        q14_evidence,
+        bindings=(
+            current.model_copy(update={"evaluator_sha256": "0" * 64}),
+            *q14_evidence.bindings[1:],
+        ),
+    )
+    with pytest.raises(PackError, match="stale"):
+        verify_release(updated_evidence, output)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"reviewer_id": " "},
+        {"reviewed_at": "2000-01-01T00:00:00"},
+        {"notes": "  "},
+        {"ratings": {"realism": True}},
+        {"ratings": {"realism": 6}},
+        {"decision": "approved"},
+    ],
+)
+def test_q14_assessment_requires_strict_reviewer_inputs(change):
+    data = synthetic_assessment().model_dump(mode="json")
+    if "ratings" in change:
+        data["ratings"].update(change["ratings"])
+    else:
+        data.update(change)
+    with pytest.raises(ValidationError):
+        Assessment.model_validate_json(canonical_json(data))
+
+
+def test_q14_critical_rating_blocks_even_above_weighted_minimum(q14_evidence):
+    binding = q14_evidence.bindings[0]
+    ratings = Ratings(**(dict.fromkeys(Ratings.model_fields, 5) | {"verifier": 3}))
+    record = q14_evidence.pending()[binding.task_id].model_copy(
+        update={"assessment": synthetic_assessment(ratings=ratings)}
+    )
+    assert review_status(binding, record) == "revision_required"
+
+
+def test_q14_self_consistent_modified_archive_fails_against_evidence(q14_evidence, tmp_path):
+    reviews = tmp_path / "pending"
+    output = tmp_path / "reviewer"
+    prepare_records(q14_evidence, reviews)
+    write_release(q14_evidence, reviews, output)
+    manifest_path = output / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    target = next(item for item in manifest["artifacts"] if item["path"].startswith("tasks/"))
+    tampered = (output / target["path"]).read_bytes() + b" "
+    (output / target["path"]).write_bytes(tampered)
+    target.update(sha256=sha256(tampered).hexdigest(), size_bytes=len(tampered))
+    manifest_path.write_bytes(canonical_json(manifest) + b"\n")
+    (output / "reviewer.zip").write_bytes(
+        make_archive(
+            {
+                path.relative_to(output).as_posix(): path.read_bytes()
+                for path in output.rglob("*")
+                if path.is_file() and path.name != "reviewer.zip"
+            }
+        )
+    )
+    with pytest.raises(PackError, match="disagrees with verified evidence"):
+        verify_release(q14_evidence, output)
+
+
+def test_q14_missing_automated_gate_blocks_release(artifacts, tmp_path):
+    qa = tmp_path / "qa"
+    shutil.copytree(artifacts / "qa", qa)
+    path = next((qa / "tasks").glob("*/receipts.jsonl"))
+    rows = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(b"".join(rows[1:]))
+    with pytest.raises(PackError, match="all automated gates"):
+        load_evidence(artifacts / "dataset", qa, load_selection(None))
 
 
 def test_curated_export_is_deterministic_verified_and_pending(artifacts, tmp_path):

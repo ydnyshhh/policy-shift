@@ -70,6 +70,8 @@ uv run --locked --offline policyshift export verify-reviewer --bundle artifacts/
 
 The curated draft requires all automated gates to pass and carries 12 pending Q14 records. Its directory and ZIP contain the selected synthetic task views, receipts, verifier evidence, and recorded reference projections. Keep the bundle local until sharing is approved. [QA and review methodology](docs/quality-assurance.md)
 
+The version 2 reviewer bundle adds digest-bound Q14 assessments and an approval gate for the selected tasks. [Local reviewer release runbook](docs/reviewer-release.md)
+
 ## Build the reviewer dashboard
 
 ```console
