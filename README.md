@@ -58,6 +58,8 @@ uv run --locked --offline policyshift run evaluate --dataset artifacts/initial-v
 
 The initial configuration selects eight scenarios, one authored seed per scenario and three matched variants per seed. Full-pack reference and score directories group episodes by scenario and variant. The [initial workflow contracts](docs/initial-workflows.md) describe the finite actions, policy changes and evaluation boundaries.
 
+The procedural-v2 development pack adds five seeds for each of the eight scenarios, with 120 tasks in 40 matched triplets. [Offline generation and QA](docs/milestones/M12.md)
+
 ## Qualify the draft and prepare a reviewer bundle
 
 ```console

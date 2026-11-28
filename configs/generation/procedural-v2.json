@@ -1,0 +1,11 @@
+{
+  "schema_version": "2.0",
+  "release_id": "policyshift-procedural-v2",
+  "profiles": [
+    {"seed": 120101, "complexity": {"relevant": 3, "distractors": 0, "items": 2, "depth": 1, "event_slots": 2, "approval_steps": 1}},
+    {"seed": 120203, "complexity": {"relevant": 6, "distractors": 2, "items": 3, "depth": 2, "event_slots": 2, "approval_steps": 1}},
+    {"seed": 120307, "complexity": {"relevant": 8, "distractors": 5, "items": 5, "depth": 3, "event_slots": 2, "approval_steps": 2}},
+    {"seed": 120401, "complexity": {"relevant": 10, "distractors": 7, "items": 6, "depth": 3, "event_slots": 3, "approval_steps": 2}},
+    {"seed": 120511, "complexity": {"relevant": 12, "distractors": 10, "items": 8, "depth": 4, "event_slots": 3, "approval_steps": 3}}
+  ]
+}
