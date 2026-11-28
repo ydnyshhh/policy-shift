@@ -60,6 +60,8 @@ The initial configuration selects eight scenarios, one authored seed per scenari
 
 The procedural-v2 development pack adds five seeds for each of the eight scenarios, with 120 tasks in 40 matched triplets. [Offline generation and QA](docs/milestones/M12.md)
 
+The unified offline runner freezes a QA-qualified assignment plan, collects through a deterministic mock provider, and independently replays the durable run journal. [Offline runner and analysis](docs/milestones/M13.md)
+
 ## Qualify the draft and prepare a reviewer bundle
 
 ```console
