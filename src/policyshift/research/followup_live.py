@@ -13,7 +13,7 @@ from time import monotonic, sleep
 from typing import Literal
 from uuid import uuid4
 
-from policyshift.core import Contract
+from policyshift.core import Contract, sha256_json
 from policyshift.dataset import Digest, PackError, _json_line, _read, _reject_alias
 from policyshift.procedural.pack import Case
 from policyshift.procedural.runtime import Episode
@@ -65,6 +65,18 @@ class Launch(Contract):
     historical_journal_sha256: Digest
     run_id: str
     cap_usd: Decimal
+    preflight: Preflight
+
+
+class Segment(Contract):
+    approval_sha256: Digest
+    original_journal_sha256: Digest
+    prefix_sha256: Digest
+    prior_requests: int
+    prior_spend_usd: Decimal
+    first_assignment: Digest
+    first_request_sha256: Digest
+    first_request_bytes: int
     preflight: Preflight
 
 
@@ -190,9 +202,23 @@ def _assess(task: Task, env: Environment, evidence: list[ReplyEvidence]) -> tupl
     return str(episode.final_state.terminal), result
 
 
-def _fits(billed: Decimal, launch: Launch) -> bool:
+def _fits(billed: Decimal, launch: Launch, segment: Segment | None = None) -> bool:
     # Only one hold can exist. A pending hold always stops the collection loop.
-    return billed + REQUEST_RESERVE_USD <= min(launch.cap_usd, launch.preflight.key_remaining_usd)
+    reservation = billed + REQUEST_RESERVE_USD
+    available = (
+        segment.prior_spend_usd + segment.preflight.key_remaining_usd
+        if segment is not None
+        else launch.preflight.key_remaining_usd
+    )
+    return reservation <= min(launch.cap_usd, available)
+
+
+def _prefix_sha256(conn: sqlite3.Connection, count: int) -> str:
+    launch = conn.execute("SELECT body FROM launch").fetchall()
+    rows = conn.execute("SELECT * FROM turn WHERE seq<=? ORDER BY seq", (count,)).fetchall()
+    return sha256_json(
+        {"launch": [list(row) for row in launch], "turns": [list(row) for row in rows]}
+    )
 
 
 def _validate_response(row: Completion, seen: set[str]) -> None:
@@ -214,13 +240,23 @@ def _drive(
     tasks: dict[str, Task],
     launch: Launch,
     client: FollowupClient,
+    segment: Segment | None = None,
 ) -> None:
     seen = {row.meter.generation for row in launch.preflight.historical_matches}
     billed = Decimal(0)
     seq = 0
     next_start = 0.0
     ending = Ending()
-    for cell in plan.assignments:
+    cells = plan.assignments
+    if segment is not None:
+        seq = segment.prior_requests
+        billed = segment.prior_spend_usd
+        seen.update(
+            Generation.model_validate_json(raw).meter.generation
+            for (raw,) in conn.execute("SELECT settlement FROM turn")
+        )
+        cells = cells[2:]
+    for cell in cells:
         assignment = cell.assignment
         task = tasks[assignment.task_id]
         env = Environment(task, launch.run_id)
@@ -230,9 +266,20 @@ def _drive(
             while not env.frame.terminal:
                 if seq >= plan.max_requests or len(history) >= assignment.action_cap:
                     raise CollectionBlocked("frozen_action_limit_reached")
-                if not _fits(billed, launch):
+                if not _fits(billed, launch, segment):
                     raise CollectionBlocked("budget_guard_stopped_before_dispatch")
                 body = _body(plan, cell, env, history)
+                if (
+                    segment is not None
+                    and seq == segment.prior_requests
+                    and (assignment.id, digest(body), len(body))
+                    != (
+                        segment.first_assignment,
+                        segment.first_request_sha256,
+                        segment.first_request_bytes,
+                    )
+                ):
+                    raise PackError("The first linked request differs from the approved bytes.")
                 wait = next_start - monotonic()
                 if wait > 0:
                     sleep(wait)
@@ -275,7 +322,9 @@ def _drive(
             break
     with conn:
         conn.execute("INSERT INTO ending VALUES (?)", (_encode(ending),))
-    ending = _read_totals(client, launch.preflight, billed, ending)
+    baseline = segment.preflight if segment is not None else launch.preflight
+    prior = segment.prior_spend_usd if segment is not None else Decimal(0)
+    ending = _read_totals(client, baseline, billed - prior, ending)
     with conn:
         conn.execute("UPDATE ending SET body=?", (_encode(ending),))
 
@@ -340,6 +389,20 @@ def _one_row(conn: sqlite3.Connection, query: str) -> str | None:
     return str(rows[0][0]) if rows else None
 
 
+def _read_segment(conn: sqlite3.Connection) -> Segment | None:
+    if (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='continuation'"
+        ).fetchone()
+        is None
+    ):
+        return None
+    raw = _one_row(conn, "SELECT body FROM continuation")
+    if raw is None:
+        raise PackError("Missing linked continuation record.")
+    return Segment.model_validate_json(raw)
+
+
 def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) -> Report:
     launch_raw = _one_row(conn, "SELECT body FROM launch")
     if launch_raw is None:
@@ -364,11 +427,32 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         raise PackError("Follow-up stop point is outside the approved assignments.")
     by_id: dict[str, list[TurnRow]] = defaultdict(list)
     rows = tuple(TurnRow(*row) for row in conn.execute("SELECT * FROM turn ORDER BY seq"))
+    segment = _read_segment(conn)
+    if segment is not None and (
+        not 0 < segment.prior_requests <= len(rows)
+        or not 0 <= segment.prior_spend_usd < launch.cap_usd
+        or segment.prefix_sha256 != _prefix_sha256(conn, segment.prior_requests)
+        or segment.first_assignment != plan.assignments[2].assignment.id
+    ):
+        raise PackError("Linked prefix does not match the continuation record.")
     last = -1
     for index, row in enumerate(rows, 1):
         position = positions.get(row.assignment, -1)
         if position < 0 or position < last or row.seq != index or index > plan.max_requests:
             raise PackError("Follow-up reservations violate the frozen order or horizon.")
+        if segment is not None:
+            if (index <= segment.prior_requests) != (position < 2):
+                raise PackError("Linked segment overlaps the stopped prefix.")
+            if index == segment.prior_requests + 1 and (
+                row.assignment,
+                row.request_sha256,
+                row.request_bytes,
+            ) != (
+                segment.first_assignment,
+                segment.first_request_sha256,
+                segment.first_request_bytes,
+            ):
+                raise PackError("Linked journal did not start at the approved request.")
         by_id[row.assignment].append(row)
         last = position
     results = []
@@ -387,7 +471,8 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         evidence: list[ReplyEvidence] = []
         invoices: list[Generation] = []
         for offset, row in enumerate(turns):
-            if env.frame.terminal or offset >= a.action_cap or not _fits(billed, launch):
+            active = segment if segment is not None and row.seq > segment.prior_requests else None
+            if env.frame.terminal or offset >= a.action_cap or not _fits(billed, launch, active):
                 raise PackError("Follow-up reservation exceeds the approved horizon or spend.")
             body = _body(plan, cell, env, history)
             if (row.request_sha256, row.request_bytes, row.reserved_usd) != (
@@ -400,7 +485,7 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
             if response is not None:
                 _validate_response(response, seen)
             if row.settlement is None:
-                if row.seq != len(rows):
+                if row.seq != len(rows) or (segment is not None and active is None):
                     raise PackError("An outstanding reservation was followed by another request.")
                 break
             if response is None:
@@ -409,9 +494,17 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
             validate_settlement(response.meter, invoice)
             invoices.append(invoice)
             billed += invoice.meter.cost_usd
+            if (
+                segment is not None
+                and row.seq == segment.prior_requests
+                and billed != segment.prior_spend_usd
+            ):
+                raise PackError("Linked prefix spend does not match the continuation record.")
             seen.add(invoice.meter.generation)
             evidence.append(_apply(env, history, response))
         terminal, assessment = _assess(task, env, evidence) if env.frame.terminal else (None, None)
+        if segment is not None and positions[a.id] < 2 and assessment is None:
+            raise PackError("Linked prefix must contain two score-valid assignments.")
         stopped = stopped or assessment is None or ending.assignment_id == a.id
         if ending_raw and ending.reason is None and assessment is None:
             raise PackError("A claimed complete run is missing a score-valid assignment.")
@@ -429,8 +522,10 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         )
     usage = _usage(len(rows), totals)
     held = REQUEST_RESERVE_USD * (usage.reserved - usage.settled)
+    baseline = segment.preflight if segment is not None else launch.preflight
+    prior = segment.prior_spend_usd if segment is not None else Decimal(0)
     delta = (
-        ending.account_usage_after_usd - launch.preflight.key_usage_usd
+        prior + ending.account_usage_after_usd - baseline.key_usage_usd
         if ending.account_usage_after_usd is not None
         else None
     )
@@ -450,7 +545,7 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         account_reconciled=(
             held == 0
             and delta == billed
-            and ending.account_byok_after_usd == launch.preflight.key_byok_usage_usd
+            and ending.account_byok_after_usd == baseline.key_byok_usage_usd
         ),
         ending=ending,
         results=tuple(results),
