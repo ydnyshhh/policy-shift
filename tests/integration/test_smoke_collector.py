@@ -5,6 +5,7 @@ import pytest
 
 from policyshift.experiments.baseline import ScriptedBaseline, public_turn
 from policyshift.generation import compile_registered
+from policyshift.smoke import kimi
 from policyshift.smoke.collector import (
     APPROVED_ASSIGNMENTS,
     CAP_MICROS,
@@ -20,6 +21,7 @@ from policyshift.smoke.collector import (
     Usage,
     collect_fixture,
     cost_micros,
+    messages_for,
 )
 from policyshift.workflow import WorkflowSpec
 from policyshift.workflow_oracle import evaluate_workflow
@@ -198,3 +200,47 @@ def test_out_of_scope_assignments_cannot_start_a_run(cohort, tmp_path):
             cohort[::-1], out, responses=lambda _: reply("{}"), count_input=lambda _: 1000
         )
     assert not out.exists()
+
+
+def test_kimi_requests_use_the_same_public_turns_and_fit_the_byte_limit(cohort):
+    for task in cohort:
+        simulator = WorkflowSimulator(trajectory_source="qa_fixture")
+        policy = ScriptedBaseline("complete")
+        observation = simulator.reset(task.spec)
+        while observation.terminal_status is None:
+            body = kimi.request_body(observation)
+            assert len(body) <= kimi.MAX_BODY_BYTES
+            request = json.loads(body)
+            assert request == {
+                "model": "moonshotai/kimi-k3",
+                "messages": messages_for(observation),
+                "max_tokens": 2048,
+                "reasoning": {"effort": "low"},
+                "temperature": 0,
+                "top_p": 1,
+                "stream": False,
+                "response_format": {"type": "json_object"},
+                "provider": {
+                    "only": ["wafer/us"],
+                    "allow_fallbacks": False,
+                    "require_parameters": True,
+                    "zdr": True,
+                    "max_price": {"prompt": 0.276, "completion": 9.60, "request": 0},
+                },
+            }
+            action = policy.act(public_turn(observation)).model_dump(mode="json")
+            observation = simulator.step(action).observation
+        result = evaluate_workflow(simulator.finalise())
+        assert result.score_valid and result.reward == 1
+
+
+def test_kimi_size_guard_counts_serialised_utf8_bytes(cohort, monkeypatch):
+    observation = WorkflowSimulator(trajectory_source="qa_fixture").reset(cohort[0].spec)
+    observation = observation.model_copy(update={"instruction": "Check the café record"})
+    body = kimi.request_body(observation)
+    assert len(body) > len(body.decode("utf-8"))
+    monkeypatch.setattr(kimi, "MAX_BODY_BYTES", len(body))
+    assert kimi.request_body(observation) == body
+    monkeypatch.setattr(kimi, "MAX_BODY_BYTES", len(body) - 1)
+    with pytest.raises(CollectionBlocked, match="request_body_exceeds_byte_limit"):
+        kimi.request_body(observation)

@@ -93,17 +93,21 @@ def load_smoke(dataset: Path, qa: Path, config: Path, frozen: Path) -> tuple[Smo
     return tuple(cohort)
 
 
-def request_for(observation: WorkflowObservation) -> Request:
+def messages_for(observation: WorkflowObservation) -> list[JsonValue]:
     turn = public_turn(observation)
+    return [
+        {"role": "system", "content": INSTRUCTIONS},
+        {
+            "role": "user",
+            "content": canonical_json(turn.model_dump(mode="json")).decode("utf-8"),
+        },
+    ]
+
+
+def request_for(observation: WorkflowObservation) -> Request:
     return {
         "model": MODEL,
-        "messages": [
-            {"role": "system", "content": INSTRUCTIONS},
-            {
-                "role": "user",
-                "content": canonical_json(turn.model_dump(mode="json")).decode("utf-8"),
-            },
-        ],
+        "messages": messages_for(observation),
         "reasoning": {"enabled": False},
         "temperature": 0,
         "top_p": 1,
