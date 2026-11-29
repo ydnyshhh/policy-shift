@@ -11,8 +11,10 @@ from pathlib import Path
 import pytest
 
 from policyshift.dataset import PackError
+from policyshift.m17.journal import Receipt
 from policyshift.m17.plan import build_plan, encode
-from policyshift.m17_live.collection import Turn, _fits, collect, verify_run
+from policyshift.m17_live import request51
+from policyshift.m17_live.collection import Turn, _fits, _initial_replay, collect, verify_run
 from policyshift.m17_live.continuation import (
     BillingSample,
     Proof,
@@ -149,7 +151,7 @@ class SyntheticHTTP(LiveClient):
             control = identity in self.control_ids
             if (
                 self.fault == "pending"
-                or (self.fault == "pending9" and identity == "gen-m17-test-9")
+                or self.fault == f"pending{identity.removeprefix('gen-m17-test-')}"
             ) and not control:
                 raise ProviderHTTPFailure(404, {"status": 404, "retry_after_seconds": 120})
             if self.fault == "delay" and not control and identity not in self.delayed:
@@ -162,6 +164,7 @@ class SyntheticHTTP(LiveClient):
                     "model": route.upstream_model,
                     "provider_name": "Wafer",
                     "is_byok": False,
+                    "cancelled": self.fault == "cancelled50" and identity == "gen-m17-test-50",
                     "native_tokens_prompt": 999 if mismatched else 1000,
                     "native_tokens_completion": 10,
                     "total_cost": "0.000100",
@@ -184,8 +187,8 @@ class SyntheticHTTP(LiveClient):
         return {
             "model": route.model,
             "provider": "Wafer",
-            "id": "gen-m17-test-9"
-            if self.fault == "duplicate9"
+            "id": "gen-m17-test-" + self.fault.removeprefix("duplicate")
+            if self.fault in ("duplicate9", "duplicate50")
             else f"gen-m17-test-{self.requests}",
             "choices": [
                 {"finish_reason": "stop", "message": {"content": synthetic_reply(payload)}}
@@ -452,3 +455,136 @@ def test_pending_production_approval_gates_before_provider_setup(monkeypatch, ca
         with pytest.raises(SystemExit) as stopped:
             main()
         assert stopped.value.code == 1 and "approval is pending" in capsys.readouterr().err
+
+
+@pytest.fixture
+def stopped_fifty(inputs, runner, tmp_path):
+    plan, cases = inputs
+    client = runner("pending50")
+    parent = tmp_path / "parent-fifty"
+    collect(
+        plan,
+        cases,
+        parent,
+        client,
+        preflight(plan, client),
+        clock=lambda: client.now,
+        pause=client.wait,
+    )
+    client.fault = ""
+    generation = client.lookups("gen-m17-test-50")[-1].receipt
+    assert generation is not None
+    return client, parent, Receipt(generation=generation), client.billing()
+
+
+def test_request_51_junction_preserves_prefix_and_applies_late_action_once(
+    inputs,
+    stopped_fifty,
+    tmp_path,
+    monkeypatch,
+):
+    plan, cases = inputs
+    client, parent, receipt, billing = stopped_fifty
+    original = (parent / "journal.sqlite3").read_bytes()
+    parent_report, launch, state = _initial_replay(plan, cases, parent)
+    assert parent_report.logical_actions == 49 and parent_report.dispatch_markers == 50
+    recovery = request51._recover(plan, cases, launch, state, receipt, billing)
+    proposal = recovery.proposal
+    assert proposal.previously_applied == 49 and proposal.recovered_actions == 50
+    assert proposal.next_physical == 51 and client.requests == 50
+    assert proposal.held_usd == 0 and proposal.settled_usd == Decimal("0.0050")
+    assert proposal.remaining_cap_usd == Decimal("4.9950")
+    with pytest.raises(PackError, match="unapplied request 50"):
+        request51._restore(plan, state, receipt)
+    target = tmp_path / "synthetic-suffix"
+    monkeypatch.setattr(request51, "TARGET", target)
+    client.fault = "pending52"
+    request51._collect(plan, cases, recovery, client, clock=lambda: client.now, pause=client.wait)
+    assert client.requests == 52
+    _, launch, replay = _initial_replay(plan, cases, parent)
+    fresh = request51._recover(plan, cases, launch, replay, receipt, billing)
+    assert encode(fresh.proposal) == encode(proposal)
+    report = request51.verify_segment(plan, cases, fresh)
+    assert report.source == "synthetic_qa_fixture" and report.review_status == "review_pending"
+    assert report.ending.reason == "generation_settlement_unavailable"
+    assert report.logical_actions == 51 and report.dispatch_markers == 52
+    assert report.settled_usd == Decimal("0.0051") and report.held_usd == proposal.reserve_usd
+    entries = {e.physical: e for row in report.trace for e in row.entries}
+    for row in parent_report.trace:
+        for entry in row.entries:
+            if entry.physical < 50:
+                assert entries[entry.physical] == entry
+    assert entries[50].step_sha256 == proposal.late_step_sha256
+    assert entries[50].settlement == receipt
+    assert entries[51].request_sha256 == proposal.request_sha256
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        physical = db.execute("SELECT physical FROM turn ORDER BY physical").fetchall()
+        assert physical == [(51,), (52,)]
+    assert (parent / "journal.sqlite3").read_bytes() == original
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        raw = db.execute("SELECT body FROM metadata WHERE kind='link'").fetchone()[0]
+        link = request51.Link.model_validate_json(raw)
+        corrupt = link.model_copy(update={"next_request_sha256": "0" * 64})
+        db.execute("UPDATE metadata SET body=? WHERE kind='link'", (encode(corrupt),))
+    _, launch, replay = _initial_replay(plan, cases, parent)
+    fresh = request51._recover(plan, cases, launch, replay, receipt, billing)
+    with pytest.raises(PackError, match="differs from the verified link"):
+        request51.verify_segment(plan, cases, fresh)
+
+
+def test_request_51_rejects_duplicate_late_generation(inputs, stopped_fifty, tmp_path, monkeypatch):
+    plan, cases = inputs
+    client, parent, receipt, billing = stopped_fifty
+    _, launch, state = _initial_replay(plan, cases, parent)
+    recovered = request51._recover(plan, cases, launch, state, receipt, billing)
+    monkeypatch.setattr(request51, "TARGET", tmp_path / "duplicate")
+    client.fault = "duplicate50"
+    request51._collect(plan, cases, recovered, client, clock=lambda: client.now, pause=client.wait)
+    _, launch, replay = _initial_replay(plan, cases, parent)
+    fresh = request51._recover(plan, cases, launch, replay, receipt, billing)
+    report = request51.verify_segment(plan, cases, fresh)
+    assert report.ending.reason == "duplicate_generation_identity"
+    assert report.dispatch_markers == client.requests == 51 and report.logical_actions == 50
+    assert report.settled_usd == recovered.proposal.settled_usd
+    assert report.held_usd == plan.historical_request_reserve_usd
+
+
+@pytest.mark.parametrize("fault", ["cancelled50", "receipt", "key", "usage_drift"])
+def test_request_51_preflight_blocks_without_dispatch(
+    inputs, stopped_fifty, tmp_path, monkeypatch, fault
+):
+    plan, cases = inputs
+    client, parent, receipt, billing = stopped_fifty
+    _, launch, state = _initial_replay(plan, cases, parent)
+    recovered = request51._recover(plan, cases, launch, state, receipt, billing)
+    target = tmp_path / "blocked"
+    monkeypatch.setattr(request51, "TARGET", target)
+    client.fault = fault
+    if fault == "usage_drift":
+        client.usage += 1
+    with pytest.raises(CollectionBlocked):
+        request51._collect(plan, cases, recovered, client)
+    assert client.requests == 50 and not target.exists()
+
+
+def test_request_51_rejects_tampered_late_receipt_without_application(inputs, stopped_fifty):
+    plan, cases = inputs
+    _, parent, receipt, _ = stopped_fifty
+    _, _, state = _initial_replay(plan, cases, parent)
+    generation = receipt.generation
+    wrong = generation.meter.model_copy(update={"cost_usd": Decimal("0.01")})
+    changed = Receipt(generation=generation.model_copy(update={"meter": wrong}))
+    with pytest.raises(CollectionBlocked, match="settlement_disagree"):
+        request51._restore(plan, state, changed)
+    assert state.closed and state.logical == 49
+    assert state.held == plan.historical_request_reserve_usd
+
+
+def test_request_51_requires_owner_pin_before_provider_setup(monkeypatch, capsys):
+    monkeypatch.setattr(request51.approval, "APPROVED_REQUEST51_SHA256", None)
+    monkeypatch.setattr(request51, "LiveClient", lambda _: pytest.fail("provider was initialised"))
+    monkeypatch.setattr(request51, "load_inputs", lambda *args: pytest.fail("inputs were loaded"))
+    monkeypatch.setattr(sys, "argv", ["request51", "resume", "--approved-sha256", "a" * 64])
+    with pytest.raises(SystemExit) as stopped:
+        request51.main()
+    assert stopped.value.code == 1 and "approval" in capsys.readouterr().err
