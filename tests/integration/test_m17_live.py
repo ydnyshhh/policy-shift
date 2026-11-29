@@ -13,7 +13,7 @@ import pytest
 from policyshift.dataset import PackError
 from policyshift.m17.journal import Receipt
 from policyshift.m17.plan import build_plan, encode
-from policyshift.m17_live import request51
+from policyshift.m17_live import request51, request56
 from policyshift.m17_live.collection import Turn, _fits, _initial_replay, collect, verify_run
 from policyshift.m17_live.continuation import (
     BillingSample,
@@ -25,7 +25,7 @@ from policyshift.m17_live.continuation import (
     recover,
     verify_link,
 )
-from policyshift.m17_live.preflight import LiveClient, preflight
+from policyshift.m17_live.preflight import Billing, LiveClient, preflight
 from policyshift.procedural.pack import build, load_config
 from policyshift.procedural.qa import Summary
 from policyshift.procedural.spec import digest
@@ -65,6 +65,7 @@ class SyntheticHTTP(LiveClient):
         self.now = 0.0
         self.requests = 0
         self.usage = 0
+        self.remaining_offset = lambda _: Decimal(0)
         self.delayed = set()
         self.control_ids = tuple(f"gen-m17-control-{n}" for n in (1, 2, 3))
         self.controls = tuple(
@@ -128,22 +129,29 @@ class SyntheticHTTP(LiveClient):
             usage = self.usage
             if self.fault == "drift" and self.requests:
                 usage += 1
+            billed_usage = Decimal(usage) / 10000
+            if self.fault == "key_usage56" and self.requests >= 56:
+                billed_usage += Decimal("0.000000001")
+            limit = 5 if self.fault != "key" else 4
             return {
                 "data": {
                     "is_management_key": False,
                     "limit_reset": None,
                     "include_byok_in_limit": False,
-                    "limit": 5 if self.fault != "key" else 4,
-                    "limit_remaining": (5 if self.fault != "key" else 4) - Decimal(usage) / 10000,
-                    "usage": Decimal(usage) / 10000,
+                    "limit": limit,
+                    "limit_remaining": limit - billed_usage + self.remaining_offset(self.requests),
+                    "usage": billed_usage,
                     "byok_usage": 0,
                 }
             }
         if path == "/credits":
+            billed_usage = Decimal(self.usage) / 10000
+            if self.fault == "account_usage56" and self.requests >= 56:
+                billed_usage += Decimal("0.000000001")
             return {
                 "data": {
                     "total_credits": 4 if self.fault == "credit" else 8,
-                    "total_usage": Decimal(self.usage) / 10000,
+                    "total_usage": billed_usage,
                 }
             }
         if path.startswith("/generation?id="):
@@ -587,4 +595,144 @@ def test_request_51_requires_owner_pin_before_provider_setup(monkeypatch, capsys
     monkeypatch.setattr(sys, "argv", ["request51", "resume", "--approved-sha256", "a" * 64])
     with pytest.raises(SystemExit) as stopped:
         request51.main()
+    assert stopped.value.code == 1 and "approval" in capsys.readouterr().err
+
+
+@pytest.fixture
+def stopped_fifty_five(inputs, runner, tmp_path):
+    plan, cases = inputs
+    client = runner("")
+    client.remaining_offset = lambda n: Decimal("4e-15") if n >= 55 else Decimal(0)
+    parent = tmp_path / "parent-fifty-five"
+    collect(
+        plan,
+        cases,
+        parent,
+        client,
+        preflight(plan, client),
+        clock=lambda: client.now,
+        pause=client.wait,
+    )
+    report, launch, state = _initial_replay(plan, cases, parent)
+    assert report.ending.reason == request56.STOP_REASON
+    assert report.logical_actions == report.dispatch_markers == client.requests == 55
+    assert state.held == 0
+    return client, parent, client.billing()
+
+
+def _request56_recovery(inputs, stopped_fifty_five):
+    plan, cases = inputs
+    _, parent, observed = stopped_fifty_five
+    report, launch, state = _initial_replay(plan, cases, parent)
+    return report, request56._recover(plan, cases, launch, state, observed)
+
+
+def test_request_56_reuses_prefix_and_reconciles_rounding(
+    inputs, stopped_fifty_five, tmp_path, monkeypatch
+):
+    plan, cases = inputs
+    client, parent, observed = stopped_fifty_five
+    original = (parent / "journal.sqlite3").read_bytes()
+    old_report, recovery = _request56_recovery(inputs, stopped_fifty_five)
+    proposal = recovery.proposal
+    assert proposal.preserved_actions == 55 and proposal.next_physical == 56
+    assert proposal.settled_usd == Decimal("0.0055") and proposal.held_usd == 0
+    assert proposal.remaining_cap_usd == Decimal("4.9945")
+    client.fault = "pending57"
+    target = tmp_path / "request56"
+    monkeypatch.setattr(request56, "TARGET", target)
+    request56._collect(plan, cases, recovery, client, clock=lambda: client.now, pause=client.wait)
+    _, fresh = _request56_recovery(inputs, stopped_fifty_five)
+    report = request56.verify_segment(plan, cases, fresh)
+    assert report.source == "synthetic_qa_fixture" and report.review_status == "review_pending"
+    assert report.ending.reason == "generation_settlement_unavailable"
+    assert report.logical_actions == 56 and report.dispatch_markers == client.requests == 57
+    assert report.settled_usd == report.last_account_reconciled_usd == Decimal("0.0056")
+    assert report.held_usd == proposal.reserve_usd
+    preserved = [e for t in report.trace for e in t.entries if e.physical <= 55]
+    assert preserved == [e for t in old_report.trace for e in t.entries]
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        rows = db.execute("SELECT physical, body FROM turn ORDER BY physical").fetchall()
+        bill = db.execute("SELECT body FROM billing_wire ORDER BY seq").fetchall()
+    assert [p for p, _ in rows] == [56, 57]
+    first = Turn.model_validate_json(rows[0][1])
+    assert first.request_sha256 == proposal.request_sha256
+    samples = [Billing.model_validate_json(body) for (body,) in bill]
+    assert samples[:3] == [observed] * 3
+    (updated,) = samples[3:]
+    assert updated.key_remaining_usd - first.billing_samples[-1].key_remaining_usd == Decimal(
+        "4e-15"
+    )
+    assert (parent / "journal.sqlite3").read_bytes() == original
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        bad = updated.model_copy(update={"account_usage_usd": Decimal("0.123")})
+        db.execute("UPDATE billing_wire SET body=? WHERE seq=4", (encode(bad),))
+    _, fresh = _request56_recovery(inputs, stopped_fifty_five)
+    with pytest.raises(PackError, match="raw provider evidence"):
+        request56.verify_segment(plan, cases, fresh)
+
+
+@pytest.mark.parametrize("fault", ["key_usage56", "account_usage56", "remaining_key56"])
+def test_request_56_stops_for_actual_counter_disagreement(
+    inputs, stopped_fifty_five, tmp_path, monkeypatch, fault
+):
+    plan, cases = inputs
+    client, _, _ = stopped_fifty_five
+    _, recovered = _request56_recovery(inputs, stopped_fifty_five)
+    monkeypatch.setattr(request56, "TARGET", tmp_path / "guard")
+    client.fault = fault
+    reason = "unattributed_usage_or_billing_change"
+    if fault == "remaining_key56":
+        client.remaining_offset = lambda n: Decimal("1e-9") if n >= 56 else Decimal("4e-15")
+        reason = request56.BALANCE_ERROR
+    request56._collect(plan, cases, recovered, client, clock=lambda: client.now, pause=client.wait)
+    _, fresh = _request56_recovery(inputs, stopped_fifty_five)
+    report = request56.verify_segment(plan, cases, fresh)
+    assert report.ending.reason == reason
+    assert report.logical_actions == report.dispatch_markers == client.requests == 56
+    assert not report.account_reconciled
+
+
+def test_request_56_does_not_inflate_headroom(inputs, stopped_fifty_five, tmp_path, monkeypatch):
+    plan, cases = inputs
+    client, _, _ = stopped_fifty_five
+    _, recovered = _request56_recovery(inputs, stopped_fifty_five)
+    target = tmp_path / "blocked"
+    monkeypatch.setattr(request56, "TARGET", target)
+    client.remaining_offset = lambda _: Decimal("-4e-15")
+    assert (
+        request56.normalized_billing(client.billing()).key_remaining_usd
+        == recovered.proposal.remaining_cap_usd
+    )
+    with pytest.raises(CollectionBlocked, match="conservative headroom"):
+        request56._collect(plan, cases, recovered, client)
+    assert client.requests == 55 and not target.exists()
+
+
+@pytest.mark.parametrize("offset", ["-1e-14", "1e-14", "-1.1e-14", "1.1e-14"])
+def test_request_56_normalizes_only_bounded_remaining_key_representation(offset):
+    raw = Billing(
+        key_limit_usd=Decimal(50),
+        key_usage_usd=Decimal("5.879929334"),
+        key_remaining_usd=Decimal("44.120070666") + Decimal(offset),
+        key_byok_usage_usd=Decimal(0),
+        account_credits_usd=Decimal(20),
+        account_usage_usd=Decimal("5.879929334"),
+    )
+    if abs(Decimal(offset)) > request56.KEY_REPRESENTATION_USD:
+        with pytest.raises(CollectionBlocked, match=request56.BALANCE_ERROR):
+            request56.normalized_billing(raw)
+    else:
+        assert request56.normalized_billing(raw) == raw.model_copy(
+            update={"key_remaining_usd": Decimal("44.120070666")}
+        )
+
+
+def test_request_56_requires_owner_pin_before_provider_setup(monkeypatch, capsys):
+    monkeypatch.setattr(request56.approval, "APPROVED_REQUEST56_SHA256", None)
+    monkeypatch.setattr(request56, "LiveClient", lambda _: pytest.fail("provider was initialised"))
+    monkeypatch.setattr(request56, "load_inputs", lambda *args: pytest.fail("inputs were loaded"))
+    monkeypatch.setattr(sys, "argv", ["request56", "resume", "--approved-sha256", "a" * 64])
+    with pytest.raises(SystemExit) as stopped:
+        request56.main()
     assert stopped.value.code == 1 and "approval" in capsys.readouterr().err
