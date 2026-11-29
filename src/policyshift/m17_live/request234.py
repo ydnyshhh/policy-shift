@@ -43,7 +43,6 @@ from policyshift.m17_live.preflight import (
     RouteEvidence,
     Source,
     expected_route,
-    matched_billing,
     preflight,
     verify_preflight,
 )
@@ -58,7 +57,7 @@ from policyshift.study_live.settlement import Generation, generation_from
 
 STOP = 233
 TARGET = ROOT / "phase-a-from-request-234"
-PACKET = ROOT / "phase-a-request-234-proposal-v2"
+PACKET = ROOT / "phase-a-request-234-proposal-v3"
 PROOF = ROOT / "phase-a-request-234-recovery-receipt.json"
 PARENT_JOURNAL = "18e18699838c376e730129cd495cf25c267f18a55a284e193e35b0dd166c8425"
 PARENT_SUMMARY = "2954725ade614c4cdb43fbdfe3f0566a8401d1b0ba848f591cfd71516f186801"
@@ -82,7 +81,7 @@ class ReceiptProof(Contract):
 
 
 class Proposal(Contract):
-    schema_version: Literal["m17-request-234-dedicated-1"] = "m17-request-234-dedicated-1"
+    schema_version: Literal["m17-request-234-dedicated-3"] = "m17-request-234-dedicated-3"
     review_status: Literal["review_pending"] = "review_pending"
     source: Source
     launcher_sha256: Digest
@@ -275,6 +274,17 @@ def prepare(plan: Plan, cases: dict[str, Case]) -> Recovery:
     )
 
 
+def _posted_on_dedicated_key(before: Billing, after: Billing, cost: Decimal) -> bool:
+    return (
+        before.key_limit_usd == after.key_limit_usd
+        and before.key_byok_usage_usd == after.key_byok_usage_usd
+        and before.account_credits_usd == after.account_credits_usd
+        and after.key_usage_usd - before.key_usage_usd == cost
+        and before.key_remaining_usd - after.key_remaining_usd == cost
+        and after.account_usage_usd - before.account_usage_usd >= cost
+    )
+
+
 def _bind(
     plan: Plan, proposal: Proposal, offer: Preflight, wire: list[Billing]
 ) -> tuple[Launch, Link]:
@@ -286,7 +296,7 @@ def _bind(
         or len(wire) != 3
         or [normalized_billing(row) for row in wire] != [offer.after] * 3
         or any(row.key_remaining_usd < proposal.remaining_usd for row in wire)
-        or not matched_billing(proposal.prior_billing, offer.after, cost)
+        or not _posted_on_dedicated_key(proposal.prior_billing, offer.after, cost)
     ):
         raise CollectionBlocked("The dedicated key does not match request 233's settled charge.")
     return Launch(

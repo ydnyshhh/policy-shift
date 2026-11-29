@@ -1492,6 +1492,24 @@ def test_request_234_waits_for_late_receipt_using_only_get(runner, monkeypatch):
     assert client.requests == 0
 
 
+def test_request_234_separates_shared_account_usage_from_dedicated_charge(runner):
+    client = runner("")
+    before = client.billing()
+    cost = Decimal("0.003642484")
+    after = before.model_copy(
+        update={
+            "key_usage_usd": cost,
+            "key_remaining_usd": before.key_remaining_usd - cost,
+            "account_usage_usd": before.account_usage_usd + cost + Decimal("0.121091400"),
+        }
+    )
+    assert request234._posted_on_dedicated_key(before, after, cost)
+    inconsistent = after.model_copy(update={"key_usage_usd": cost + Decimal("0.0001")})
+    assert not request234._posted_on_dedicated_key(before, inconsistent, cost)
+    lagged = after.model_copy(update={"account_usage_usd": before.account_usage_usd})
+    assert not request234._posted_on_dedicated_key(before, lagged, cost)
+
+
 @pytest.mark.parametrize("fault", ["none", "old_id", "drift", "incompatible"])
 def test_request_215_reconciles_the_final_balance_without_claiming_exact_old_postings(
     inputs, runner, fault

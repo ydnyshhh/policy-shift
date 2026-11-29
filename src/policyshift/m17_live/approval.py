@@ -29,5 +29,5 @@ APPROVED_REQUEST233_SHA256: str | None = (
 )
 
 APPROVED_REQUEST234_SHA256: str | None = (
-    "ae8205486bbdb9cefdeb9278e9bf0ccfb2010e1af25efa011959c032b96155b7"
+    "285b8a0dbd8d46a3cfa419baef94a0fc4c117b0f4a0ef874cad46c07dbb5c398"
 )
