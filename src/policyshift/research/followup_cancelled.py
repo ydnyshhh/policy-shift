@@ -45,8 +45,8 @@ from policyshift.study_live.collection import _encode
 from policyshift.study_live.recovery import Money
 from policyshift.study_live.settlement import CAP, Generation, generation_from, validate_settlement
 
-# A future explicit owner approval must bind the exact prepared proposal digest.
-APPROVED: str | None = None
+# The owner's explicit approval binds this exact prepared proposal digest.
+APPROVED: str | None = "55e63fa65dbf6b223817e8a8ab086c94e88d08fb6c35efc5c580826c14fb2dfa"
 TARGET = ROOT / "followup-after-cancellation"
 PROPOSAL = ROOT / "followup-request-131-proposal"
 STOPPED_REQUEST = 130
