@@ -13,7 +13,7 @@ import pytest
 from policyshift.dataset import PackError
 from policyshift.m17.journal import Receipt
 from policyshift.m17.plan import build_plan, encode
-from policyshift.m17_live import request51, request56, request56_attributed
+from policyshift.m17_live import request51, request56, request56_attributed, request169
 from policyshift.m17_live.collection import Turn, _fits, _initial_replay, collect, verify_run
 from policyshift.m17_live.continuation import (
     BillingSample,
@@ -791,3 +791,178 @@ def test_request_56_attribution_requires_exact_and_disjoint_billing(
     else:
         with pytest.raises(PackError):
             request56_attributed.reconcile(proposal, evidence, csv, {}, historical)
+
+
+@pytest.fixture
+def stopped_168(inputs, runner, tmp_path, monkeypatch):
+    plan, cases = inputs
+    client = runner("")
+    original_billing = client.billing
+    outside = Decimal("0.003690000")
+    key_has_posted = False
+
+    def billing():
+        base = original_billing()
+        base = base.model_copy(
+            update={
+                "key_limit_usd": base.key_limit_usd + Decimal(5),
+                "key_remaining_usd": base.key_remaining_usd + Decimal(5),
+            }
+        )
+        if client.requests < 168:
+            return base
+        key_cost = outside if key_has_posted else Decimal(0)
+        return base.model_copy(
+            update={
+                "key_usage_usd": base.key_usage_usd + key_cost,
+                "key_remaining_usd": base.key_remaining_usd - key_cost,
+                "account_usage_usd": base.account_usage_usd + outside,
+            }
+        )
+
+    monkeypatch.setattr(client, "billing", billing)
+    root = tmp_path / "parent-168"
+    start = preflight(plan, client)
+    collect(plan, cases, root, client, start, clock=lambda: client.now, pause=client.wait)
+    report = verify_run(plan, cases, root)
+    assert report.ending.reason == request169.STOP_REASON
+    assert report.logical_actions == report.dispatch_markers == client.requests == 168
+    assert report.held_usd == 0
+    key_has_posted = True
+    return client, root, client.billing(), outside
+
+
+def _request169_recovery(inputs, stopped_168):
+    plan, cases = inputs
+    _, parent, closing, outside = stopped_168
+    report, launch, state = _initial_replay(plan, cases, parent)
+    return report, request169._recover(plan, cases, launch, state, closing, outside)
+
+
+def test_request_169_preserves_all_actions_and_dispatches_the_exact_suffix(
+    inputs, stopped_168, tmp_path, monkeypatch
+):
+    plan, cases = inputs
+    client, parent, _, _ = stopped_168
+    old_journal = (parent / "journal.sqlite3").read_bytes()
+    old_report, recovered = _request169_recovery(inputs, stopped_168)
+    proposal = recovered.proposal
+    assert proposal.preserved_actions == 168 and proposal.next_physical == 169
+    assert proposal.settled_usd == Decimal("0.0168") and proposal.held_usd == 0
+    assert proposal.outside_usd == Decimal("0.003690000")
+    assert proposal.remaining_cap_usd == Decimal("4.9832")
+    client.fault = "pending170"
+    target = tmp_path / "synthetic-suffix-169"
+    monkeypatch.setattr(request169, "TARGET", target)
+    request169._collect(plan, cases, recovered, client, clock=lambda: client.now, pause=client.wait)
+    _, fresh = _request169_recovery(inputs, stopped_168)
+    report = request169.verify_segment(plan, cases, fresh)
+    assert report.source == "synthetic_qa_fixture" and report.review_status == "review_pending"
+    assert report.ending.reason == "generation_settlement_unavailable"
+    assert report.logical_actions == 169 and report.dispatch_markers == client.requests == 170
+    assert report.settled_usd == report.last_account_reconciled_usd == Decimal("0.0169")
+    assert report.held_usd == proposal.reserve_usd
+    assert [e for t in report.trace for e in t.entries if e.physical <= 168] == [
+        e for t in old_report.trace for e in t.entries
+    ]
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        rows = db.execute("SELECT physical, body FROM turn ORDER BY physical").fetchall()
+        audit_count = db.execute("SELECT count(*) FROM billing_wire").fetchone()
+    assert [p for p, _ in rows] == [169, 170] and audit_count == (4,)
+    assert Turn.model_validate_json(rows[0][1]).request_sha256 == proposal.request_sha256
+    assert (parent / "journal.sqlite3").read_bytes() == old_journal
+
+
+@pytest.mark.parametrize("fault", ["receipt", "billing"])
+def test_request_169_refuses_changed_receipt_or_fresh_counter_before_dispatch(
+    inputs, stopped_168, tmp_path, monkeypatch, fault
+):
+    plan, cases = inputs
+    client, _, _, _ = stopped_168
+    _, recovered = _request169_recovery(inputs, stopped_168)
+    target = tmp_path / "blocked-169"
+    monkeypatch.setattr(request169, "TARGET", target)
+    if fault == "billing":
+        client.usage += 1
+    else:
+        client.fault = "receipt"
+    with pytest.raises(CollectionBlocked, match="Fresh route, receipt, billing"):
+        request169._collect(plan, cases, recovered, client)
+    assert client.requests == 168 and not target.exists()
+
+
+@pytest.mark.parametrize("fault", ["none", "old_id", "wrong_amount", "account_drift", "wrong_key"])
+def test_request_169_requires_itemized_charge_and_exact_counter_agreement(
+    inputs, stopped_168, fault
+):
+    plan, cases = inputs
+    _, root, closing, outside = stopped_168
+    _, launch, state = _initial_replay(plan, cases, root)
+    study = {
+        item.settlement.generation.meter.generation: item.settlement.generation
+        for items in state.grouped.values()
+        for item in items
+        if item.settlement is not None
+    }
+    assert state.last is not None and state.last.settlement is not None
+    start = launch.preflight.checked_at
+    first = start + timedelta(seconds=6)
+    row = Row(
+        generation_id="gen-fixture-external",
+        created_at=start + timedelta(seconds=1),
+        model="fixture",
+        provider="Moonshot AI",
+        key_label="other-key" if fault == "wrong_key" else "project-key",
+        prompt_tokens=1,
+        completion_tokens=1,
+        cost_usd=outside + Decimal("1e-9") if fault == "wrong_amount" else outside,
+        is_byok=False,
+    )
+    csv = (
+        "Generation ID,API Key,Value,% of Total\n"
+        + "".join(f"{gid},project-key,{r.meter.cost_usd},0\n" for gid, r in study.items())
+        + f"{row.generation_id},{row.key_label},{row.cost_usd},0\n"
+    ).encode()
+    if fault == "account_drift":
+        closing = closing.model_copy(
+            update={"account_usage_usd": closing.account_usage_usd + Decimal("1e-9")}
+        )
+    samples = tuple(
+        request56_attributed.Sample(checked_at=first + timedelta(seconds=i), billing=closing)
+        for i in (0, 5, 10, 15)
+    )
+    probe = request169.CounterProbe(
+        schema_version="m17-request169-read-only-counter-1",
+        paid_calls=0,
+        review_status="review_pending",
+        samples=(samples[2], samples[3]),
+    )
+    evidence = request169.Attribution(
+        schema_version="m17-request169-billing-evidence-1",
+        review_status="review_pending",
+        paid_calls=0,
+        checked_at=samples[3].checked_at,
+        prior_audit_sha256="0" * 64,
+        counter_probe_sha256="1" * 64,
+        activity_csv_sha256=digest(csv),
+        outside_receipt=row,
+        request_168_receipt=state.last.settlement.generation,
+        confirming_billing=closing,
+    )
+    historical = state.seen | ({row.generation_id} if fault == "old_id" else set())
+    args = (launch, study, historical, (samples[0], samples[1]), probe, evidence, csv)
+    if fault == "none":
+        assert request169.reconcile(*args) == closing
+    else:
+        with pytest.raises(PackError):
+            request169.reconcile(*args)
+
+
+def test_request_169_requires_owner_pin_before_loading_provider(monkeypatch, capsys):
+    monkeypatch.setattr(request169.approval, "APPROVED_REQUEST169_SHA256", None)
+    monkeypatch.setattr(request169, "LiveClient", lambda _: pytest.fail("provider was initialised"))
+    monkeypatch.setattr(request169, "load_inputs", lambda *args: pytest.fail("inputs were loaded"))
+    monkeypatch.setattr(sys, "argv", ["request169", "resume", "--approved-sha256", "a" * 64])
+    with pytest.raises(SystemExit) as stopped:
+        request169.main()
+    assert stopped.value.code == 1 and "approval" in capsys.readouterr().err
