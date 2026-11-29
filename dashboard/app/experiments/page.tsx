@@ -1,12 +1,14 @@
 import { Badge, Card, PageTitle } from "../../components/ui";
 import { StudyPanels } from "../../components/studies";
+import { M17Panel } from "../../components/m17";
+import { loadM17Projection, type M17Projection } from "../../lib/m17-data";
 import { type FollowupProjection, type ResearchIndex, loadResearchIndex } from "../../lib/research-data";
 
 export const metadata = { title: "Research results" };
 
 const armLabels = { minimal: "Minimal", history: "History", structured_progress: "Structured progress" };
 
-function ResearchResults({ index }: { index: ResearchIndex | null }) {
+function ResearchResults({ index, m17 }: { index: ResearchIndex | null; m17: M17Projection | null }) {
   return <>
     <PageTitle title="Research results" description="Dataset versions, procedural difficulty profiles and reviewed model outcomes." />
     {!index ? <Card><h2>Research projection unavailable</h2><p>Build the local research projection to inspect its dataset and study summaries.</p></Card> : <>
@@ -34,6 +36,7 @@ function ResearchResults({ index }: { index: ResearchIndex | null }) {
       </Card>
       {index.studies ? <StudyPanels views={index.studies} /> : <ModelResults results={index.model_results} />}
     </>}
+    {m17 && <M17Panel projection={m17} />}
   </>;
 }
 
@@ -101,5 +104,5 @@ function FollowupResults({ projection }: { projection: FollowupProjection }) {
 }
 
 export default function Experiments() {
-  return <ResearchResults index={loadResearchIndex()} />;
+  return <ResearchResults index={loadResearchIndex()} m17={loadM17Projection()} />;
 }

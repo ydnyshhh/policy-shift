@@ -86,6 +86,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       POLICYSHIFT_REQUIRE_RESEARCH: "1"
+      POLICYSHIFT_REQUIRE_M17: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -117,6 +118,9 @@ jobs:
           uv run --locked --offline python -m policyshift.reviewer.supplement verify-zip --reviewer-zip dashboard/public/data-v2/reviewer-v2.zip --reviewer-sha256 "$zip_sha" --archive dashboard/public/data-v2/supplement/qa-evidence.zip --sha256 "$evidence_sha"
           uv run --locked --offline python -m policyshift.research dashboard --legacy-dataset artifacts/research-ci/v1 --legacy-qa artifacts/research-ci/v1-qa --procedural-dataset artifacts/research-ci/v2 --procedural-qa artifacts/research-ci/v2-qa --paired-studies --output artifacts/research-ci/index.json
           echo "POLICYSHIFT_RESEARCH_INDEX=$GITHUB_WORKSPACE/artifacts/research-ci/index.json" >> "$GITHUB_ENV"
+          uv run --locked --offline python -m policyshift.m17 --dataset artifacts/research-ci/v2 --qa artifacts/research-ci/v2-qa freeze --output artifacts/research-ci/m17-plan
+          uv run --locked --offline python -m policyshift.m17 --dataset artifacts/research-ci/v2 --qa artifacts/research-ci/v2-qa reviewer-projection --plan artifacts/research-ci/m17-plan --output artifacts/research-ci/m17-index.json
+          echo "POLICYSHIFT_M17_INDEX=$GITHUB_WORKSPACE/artifacts/research-ci/m17-index.json" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version-file: dashboard/.node-version

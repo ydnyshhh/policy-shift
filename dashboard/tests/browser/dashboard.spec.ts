@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { loadIndex, loadSample, verifyData } from "../../lib/data";
+import { loadM17Projection } from "../../lib/m17-data";
 import { loadResearchIndex } from "../../lib/research-data";
 import { loadProceduralDetail, loadSupplement, verifyProcedural } from "../../lib/procedural-data";
 
@@ -110,6 +111,17 @@ test("renders the verified research index with frontend data parity", async ({ p
     } else {
       await expect(page.getByText(/withheld pending review/)).toBeVisible();
       await expect(page.getByRole("table", { name: /outcomes by/ })).toHaveCount(0);
+    }
+  }
+  const m17 = loadM17Projection();
+  if (m17) {
+    await expect(page.getByRole("heading", { name: "M17 Kimi K3 cross-environment study" })).toBeVisible();
+    await expect(page.getByText("M17.0 offline qualification · Model study not run")).toBeVisible();
+    await expect(page.getByText(/0 \/ 72 primary model assignments collected/)).toBeVisible();
+    await expect(page.getByTitle(m17.plan_sha256)).toHaveText(`Frozen plan ${m17.plan_sha256.slice(0, 12)}`);
+    if (m17.synthetic_status === "review_pending") {
+      await expect(page.getByText("Synthetic QA results and traces are withheld pending independent review.")).toBeVisible();
+      await expect(page.getByRole("table", { name: "Verified synthetic trajectory" })).toHaveCount(0);
     }
   }
 });
