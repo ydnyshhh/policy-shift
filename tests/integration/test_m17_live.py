@@ -13,7 +13,14 @@ import pytest
 from policyshift.dataset import PackError
 from policyshift.m17.journal import Receipt
 from policyshift.m17.plan import build_plan, encode
-from policyshift.m17_live import request51, request56, request56_attributed, request169, request199
+from policyshift.m17_live import (
+    request51,
+    request56,
+    request56_attributed,
+    request169,
+    request199,
+    request215,
+)
 from policyshift.m17_live.collection import (
     Launch,
     Turn,
@@ -1135,4 +1142,169 @@ def test_request_199_requires_approval_before_provider_setup(monkeypatch, capsys
     monkeypatch.setattr(sys, "argv", ["request199", "resume", "--approved-sha256", "a" * 64])
     with pytest.raises(SystemExit) as stopped:
         request199.main()
+    assert stopped.value.code == 1 and "approval" in capsys.readouterr().err
+
+
+def test_request_215_preserves_the_entire_prefix_and_starts_with_the_bound_body(
+    inputs, runner, tmp_path, monkeypatch
+):
+    plan, cases = inputs
+    client = runner("")
+    original_billing = client.billing
+    stop_delta = Decimal("0.008734956")
+    total = Decimal("0.121126800")
+    posted = False
+
+    def billing():
+        base = original_billing()
+        account_cost = (total if posted else stop_delta) if client.requests >= 214 else 0
+        key_cost = total if posted else 0
+        return base.model_copy(
+            update={
+                "key_limit_usd": base.key_limit_usd + 5,
+                "key_remaining_usd": base.key_remaining_usd + 5 - key_cost,
+                "key_usage_usd": base.key_usage_usd + key_cost,
+                "account_usage_usd": base.account_usage_usd + account_cost,
+            }
+        )
+
+    monkeypatch.setattr(client, "billing", billing)
+    parent = tmp_path / "synthetic-parent-214"
+    collect(
+        plan,
+        cases,
+        parent,
+        client,
+        preflight(plan, client),
+        clock=lambda: client.now,
+        pause=client.wait,
+    )
+    posted = True
+    original = (parent / "journal.sqlite3").read_bytes()
+    report, launch, state = _initial_replay(plan, cases, parent)
+    assert report.logical_actions == report.dispatch_markers == client.requests == 214
+    assert report.ending.reason == request215.STOP_REASON
+    reconciliation = request215.Reconciled(client.billing(), total, Decimal("0.039511200"), 54)
+    recovered = request215._recover(plan, cases, launch, state, reconciliation)
+    proposal = recovered.proposal
+    assert proposal.next_physical == 215 and proposal.preserved_actions == 214
+    assert proposal.settled_usd == Decimal("0.0214") and proposal.held_usd == 0
+    assert proposal.remaining_cap_usd == Decimal("4.9786")
+    target = tmp_path / "synthetic-child-215"
+    monkeypatch.setattr(request215, "TARGET", target)
+    client.fault = "receipt"
+    with pytest.raises(CollectionBlocked, match="Fresh route, receipt, billing"):
+        request215._collect(plan, cases, recovered, client)
+    assert client.requests == 214 and not target.exists()
+    client.fault = "pending216"
+    request215._collect(plan, cases, recovered, client, clock=lambda: client.now, pause=client.wait)
+    _, launch, state = _initial_replay(plan, cases, parent)
+    fresh = request215._recover(plan, cases, launch, state, reconciliation)
+    replay = request215.verify_segment(plan, cases, fresh)
+    assert replay.source == "synthetic_qa_fixture" and replay.review_status == "review_pending"
+    assert replay.ending.reason == "generation_settlement_unavailable"
+    assert replay.logical_actions == 215 and replay.dispatch_markers == client.requests == 216
+    assert replay.settled_usd == replay.last_account_reconciled_usd == Decimal("0.0215")
+    assert replay.held_usd == proposal.reserve_usd
+    assert [e for t in replay.trace for e in t.entries if e.physical <= 214] == [
+        e for t in report.trace for e in t.entries
+    ]
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        rows = db.execute("SELECT physical, body FROM turn ORDER BY physical").fetchall()
+    assert [p for p, _ in rows] == [215, 216]
+    assert Turn.model_validate_json(rows[0][1]).request_sha256 == proposal.request_sha256
+    assert (parent / "journal.sqlite3").read_bytes() == original
+
+
+@pytest.mark.parametrize("fault", ["none", "old_id", "drift", "incompatible"])
+def test_request_215_reconciles_the_final_balance_without_claiming_exact_old_postings(
+    inputs, runner, fault
+):
+    plan, _ = inputs
+    client = runner("")
+    evidence = preflight(plan, client)
+    launch = Launch(
+        source="synthetic_qa_fixture",
+        preflight=evidence,
+        preflight_sha256=digest(encode(evidence)),
+        run_id="1" * 64,
+    )
+    start = evidence.checked_at
+    receipt = client.controls[0]
+    rows = tuple(
+        Row(
+            generation_id=f"gen-fixture-{i}",
+            created_at=start + timedelta(seconds=12 if i == 3 else i + 1),
+            model="fixture",
+            provider="Moonshot AI",
+            key_label="project-key",
+            prompt_tokens=1,
+            completion_tokens=1,
+            cost_usd=Decimal(cost),
+            is_byok=False,
+        )
+        for i, cost in enumerate(("0.003", "0.002", "0.001", "0.005"))
+    )
+
+    def sample(seconds, key_outside, account_outside):
+        base = evidence.after
+        key_cost = receipt.meter.cost_usd + Decimal(key_outside)
+        account_cost = receipt.meter.cost_usd + Decimal(account_outside)
+        bill = base.model_copy(
+            update={
+                "key_usage_usd": base.key_usage_usd + key_cost,
+                "key_remaining_usd": base.key_remaining_usd - key_cost,
+                "account_usage_usd": base.account_usage_usd + account_cost,
+            }
+        )
+        return request56_attributed.Sample(
+            checked_at=start + timedelta(seconds=seconds), billing=bill
+        )
+
+    old = "0.0035" if fault == "incompatible" else "0.003"
+    archive = (sample(4, old, old), sample(9, old, old))
+    probe = request215.CounterProbe(
+        schema_version="m17-request215-counter-1",
+        paid_calls=0,
+        review_status="review_pending",
+        samples=(sample(10, "0.004", "0.005"), sample(15, "0.007", "0.006")),
+    )
+    csv = (
+        "Generation ID,API Key,Value,% of Total\n"
+        f"{receipt.meter.generation},project-key,{receipt.meter.cost_usd},0\n"
+        + "".join(f"{r.generation_id},project-key,{r.cost_usd},0\n" for r in rows)
+    ).encode()
+    final_account = "0.011000001" if fault == "drift" else "0.011"
+    attribution = request215.Attribution(
+        schema_version="m17-request215-billing-attribution-1",
+        paid_calls=0,
+        review_status="review_pending",
+        prior_audit_sha256="0" * 64,
+        counter_probe_sha256="1" * 64,
+        activity_sha256=digest(csv),
+        window_end=start + timedelta(seconds=18),
+        outside_receipts=tuple(
+            request215.ReceiptDetail(receipt=r, generation_time_ms=10, latency_ms=20) for r in rows
+        ),
+        request_214_receipt=receipt,
+        samples=(sample(20, "0.011", final_account), sample(25, "0.011", final_account)),
+    )
+    known = {rows[0].generation_id} if fault == "old_id" else set()
+    args = (launch, {receipt.meter.generation: receipt}, known, archive, probe, attribution, csv)
+    if fault == "none":
+        result = request215.reconcile(*args)
+        assert result.archived_gap_usd == Decimal("0.003")
+        assert result.outside_usd == Decimal("0.011") and result.archived_compatible_subsets == 2
+    else:
+        with pytest.raises(PackError):
+            request215.reconcile(*args)
+
+
+def test_request_215_requires_owner_approval_before_provider_setup(monkeypatch, capsys):
+    monkeypatch.setattr(request215.approval, "APPROVED_REQUEST215_SHA256", None)
+    monkeypatch.setattr(request215, "LiveClient", lambda _: pytest.fail("provider was initialised"))
+    monkeypatch.setattr(request215, "load_inputs", lambda *args: pytest.fail("inputs were loaded"))
+    monkeypatch.setattr(sys, "argv", ["request215", "resume", "--approved-sha256", "a" * 64])
+    with pytest.raises(SystemExit) as stopped:
+        request215.main()
     assert stopped.value.code == 1 and "approval" in capsys.readouterr().err
