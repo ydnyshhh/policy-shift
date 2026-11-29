@@ -1,20 +1,26 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ReferenceScore } from "../../../components/reference-score";
+import { ProceduralTrace } from "../../../components/procedural";
 import { Timeline } from "../../../components/timeline";
 import { Badge, Card, DownloadLink, PageTitle } from "../../../components/ui";
 import { loadIndex, loadSample } from "../../../lib/data";
 import { humanize } from "../../../lib/metrics";
+import { loadProcedural } from "../../../lib/procedural-data";
 
 export const dynamicParams = false;
 export const metadata = { title: "Reference trajectory" };
 
 export function generateStaticParams() {
-  return loadIndex().samples.map((sample) => ({ id: sample.task_id }));
+  return [...loadIndex().samples.map(({ task_id }) => ({ id: task_id })),
+    ...(loadProcedural()?.release.samples.map(({ task }) => ({ id: task.task_id })) ?? [])];
 }
 
 export default async function TrajectoryPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
+  if (loadProcedural()?.release.samples.some(({ task }) => task.task_id === id)) {
+    return <ProceduralTrace id={id} />;
+  }
   const sample = loadIndex().samples.find((entry) => entry.task_id === id);
   if (!sample) notFound();
   const { reference, trace, downloads } = loadSample(sample);

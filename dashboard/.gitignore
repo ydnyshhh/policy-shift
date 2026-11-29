@@ -2,6 +2,7 @@ node_modules/
 .next/
 out/
 public/data/
+public/data-v2/
 test-results/
 playwright-report/
 next-env.d.ts

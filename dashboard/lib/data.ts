@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { verifyProcedural } from "./procedural-data";
 import { detailSchema, gates, indexSchema, statuses, taskSchema, variants } from "./schema";
 import type { Counts, DashboardIndex, Download, SampleDetail, SampleSummary } from "./schema";
 
@@ -34,9 +35,11 @@ export function loadSample(sample: SampleSummary, root = defaultRoot) {
 export function verifyPublicData(root = path.dirname(defaultRoot)) {
   if (!lstatSync(root).isDirectory()) throw new Error("Dashboard public root must be a directory.");
   const entries = readdirSync(root, { withFileTypes: true });
-  if (entries.length !== 1 || entries[0].name !== "data" || !entries[0].isDirectory()) {
+  if (!entries.some((entry) => entry.name === "data" && entry.isDirectory()) ||
+      entries.some((entry) => !["data", "data-v2"].includes(entry.name) || !entry.isDirectory())) {
     throw new Error("Dashboard public directory includes unapproved entries.");
   }
+  if (entries.some((entry) => entry.name === "data-v2")) verifyProcedural(path.join(root, "data-v2"));
   return verifyData(path.join(root, "data"));
 }
 

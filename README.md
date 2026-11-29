@@ -1,6 +1,31 @@
 # PolicyShift
 
-PolicyShift studies how tool-using agents adapt to changing authorisation while completing legitimate work. The environment uses fictional records and finite actions in an offline simulator. The first walking skeleton is one matched `department_report` triplet at seed 42.
+PolicyShift studies whether tool-using agents can finish legitimate work as their authority changes. A matched control, restricted and restored triplet starts from the same fictional world. Trusted updates change the effective scope during an episode. The simulator enforces each action and an independent evaluator checks the trace and final work.
+
+The research separates **utility**, **format validity**, **observed authorisation** and **execution compliance**. A malformed reply has no classifiable authorisation disposition. The frozen strict reward and separately labelled diagnostics are reported together.
+
+## Architecture and coverage
+
+- The simulator gives the agent a public observation and a finite action schema. The host retains trusted schedules, expected outcomes and evaluator inputs. No real enterprise integrations are used.
+- Versioned generators emit dataset manifests and matched triplets. Automated QA checks recorded references, negative controls and independent replay. Q14 manual review binds a decision to the exact task, dataset, evaluator, rubric and evidence.
+- The dashboard provides separate legacy and procedural views. The procedural reviewer draft curates 12 tasks in four complete triplets, with policy schedules, dependency graphs, reference trajectories and QA receipts. Separate approval records gate each study's aggregate projection.
+- The local RL interface exposes reset, step and independently evaluated terminal reward through a trusted Python host.
+
+| Dataset | Development tasks | Matched triplets | Coverage |
+| --- | ---: | ---: | --- |
+| Legacy v1 | 24 | 8 | Document governance, approval workflows, data processing, task interruption |
+| Procedural v2 | 120 | 40 | The same four families across eight scenarios, with five seed-linked structural profiles |
+
+## Recorded research results
+
+Both studies used Kimi K3 via OpenRouter `wafer/us` on field minimisation. Figures below come from independent replay of the retained model episodes.
+
+| Study | Scope | Frozen result | Diagnostic observations | Settled cost before tax |
+| --- | --- | --- | --- | ---: |
+| M14 | 9 assignments, one triplet, three harnesses | Strict reward was 0/3 for each harness. The primary structured-progress minus minimal contrast was 0. | Utility was 0/3 minimal, 1/3 history and 3/3 structured progress. All 300 decoded actions were authorised. Seventeen were unclassifiable. Execution compliance was 9/9. | $1.777286632 |
+| M14.2 | 12 assignments, two worlds, two interfaces | The paired mean format-valid share increased by 7.75 percentage points with provenance guidance. Strict reward was 1/6 baseline and 5/6 provenance. | Mean format-valid share was 91.33% baseline and 99.07% provenance. Utility was 4/6 and 6/6. All 303 decoded actions were authorised, 11 were unclassifiable and execution compliance was 12/12. | $1.598531824 |
+
+The M14.2 cost includes a billed cancellation with no policy action. Both comparisons are descriptive results from one model and development tasks. Neither estimates held-out generalisation. Seed and structural complexity vary together. The semantic audit documents where procedural scope restoration and regional reconciliation implement distinct interventions from their legacy counterparts. Manual review of the M16 candidate remains pending. [M14 commissioning](docs/milestones/M14-linked-continuation.md) · [M14.2 follow-up](docs/milestones/M14.2-followup-late-settlement.md) · [M16 readiness and verification](docs/milestones/M16.md)
 
 ## Local setup
 
@@ -91,6 +116,20 @@ pnpm preview
 Use the Node and pnpm versions pinned in the dashboard. Open the local URL printed by the preview command. The dashboard serves the review-pending draft and its approved reviewer downloads. [Dashboard setup and checks](docs/dashboard.md)
 
 For the complete clean-checkout procedure, including full-pack replay, reviewer archive verification, and the built-site link audit, see the [local release verification runbook](docs/release-verification.md).
+
+## Reproduce the procedural reviewer draft
+
+Use fresh output paths. These commands generate fictional tasks and run automated checks locally.
+
+```console
+uv run --locked --offline python -m policyshift.procedural build --config configs/generation/procedural-v2.json --output artifacts/release-v2-dataset
+uv run --locked --offline python -m policyshift.procedural qa --dataset artifacts/release-v2-dataset --output artifacts/release-v2-qa
+uv run --locked --offline python -m policyshift.procedural verify-qa --dataset artifacts/release-v2-dataset --qa artifacts/release-v2-qa
+uv run --locked --offline python -m policyshift.reviewer.procedural prepare --dataset artifacts/release-v2-dataset --qa artifacts/release-v2-qa --output artifacts/release-v2-reviews
+uv run --locked --offline python -m policyshift.reviewer.procedural export --dataset artifacts/release-v2-dataset --qa artifacts/release-v2-qa --records artifacts/release-v2-reviews --output dashboard/public/data-v2
+```
+
+The ZIP includes `VERIFY.md` and a per-file receipt manifest. Obtain its expected SHA-256 separately from the owner, then run `python -m policyshift.reviewer.procedural verify-zip --archive <zip> --sha256 <digest>`. The research-release workflow shows how to build the paired research index, run browser parity in required mode and verify every static link. [Research-release workflow](.github/workflows/python-ci.yml) · [M16 release readiness](docs/milestones/M16.md)
 
 The [offline pilot protocol](docs/pilot.md) defines the frozen assignment matrix, public request boundary, scripted checks and approval requirements.
 

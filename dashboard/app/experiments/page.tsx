@@ -1,4 +1,5 @@
 import { Badge, Card, PageTitle } from "../../components/ui";
+import { StudyPanels } from "../../components/studies";
 import { type FollowupProjection, type ResearchIndex, loadResearchIndex } from "../../lib/research-data";
 
 export const metadata = { title: "Research results" };
@@ -31,7 +32,7 @@ function ResearchResults({ index }: { index: ResearchIndex | null }) {
           </tr>)}</tbody>
         </table></div>
       </Card>
-      <ModelResults results={index.model_results} />
+      {index.studies ? <StudyPanels views={index.studies} /> : <ModelResults results={index.model_results} />}
     </>}
   </>;
 }

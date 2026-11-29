@@ -1,20 +1,25 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { ProceduralPair } from "../../../components/procedural";
 import { Badge, Card, JsonPreview, PageTitle } from "../../../components/ui";
 import { compareTriplet } from "../../../lib/comparison";
 import { loadIndex, loadSample } from "../../../lib/data";
 import { humanize } from "../../../lib/metrics";
+import { loadProcedural } from "../../../lib/procedural-data";
 import { variants } from "../../../lib/schema";
 
 export const dynamicParams = false;
 export const metadata = { title: "Matched comparison" };
 
 export function generateStaticParams() {
-  return loadIndex().pairs.map((pair) => ({ id: pair.pair_id }));
+  return [...loadIndex().pairs.map(({ pair_id }) => ({ id: pair_id })),
+    ...(loadProcedural()?.release.pairs.map(({ pair_id }) => ({ id: pair_id })) ?? [])];
 }
 
 export default async function PairPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
+  const procedural = loadProcedural()?.release.pairs.find(({ pair_id }) => pair_id === id);
+  if (procedural) return <ProceduralPair pair={procedural} />;
   const index = loadIndex();
   const pair = index.pairs.find((entry) => entry.pair_id === id);
   if (!pair) notFound();

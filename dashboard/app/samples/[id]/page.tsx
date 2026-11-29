@@ -1,24 +1,32 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ReceiptList } from "../../../components/receipts";
+import { ProceduralSample } from "../../../components/procedural";
 import { Badge, Card, DownloadLink, PageTitle } from "../../../components/ui";
 import { loadIndex, loadSample } from "../../../lib/data";
 import { humanize, score } from "../../../lib/metrics";
+import { loadProcedural } from "../../../lib/procedural-data";
 
 export const dynamicParams = false;
 
 export function generateStaticParams() {
-  return loadIndex().samples.map((sample) => ({ id: sample.task_id }));
+  return [...loadIndex().samples.map(({ task_id }) => ({ id: task_id })),
+    ...(loadProcedural()?.release.samples.map(({ task }) => ({ id: task.task_id })) ?? [])];
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const sample = loadIndex().samples.find((item) => item.task_id === id);
-  return { title: sample ? `${humanize(sample.scenario)} · ${sample.variant}` : "Sample" };
+  const procedural = loadProcedural()?.release.samples.find(({ task }) => task.task_id === id)?.task;
+  const selected = sample ?? procedural;
+  return { title: selected ? `${humanize(selected.scenario)} · ${selected.variant}` : "Sample" };
 }
 
 export default async function SamplePage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
+  const index = loadProcedural();
+  const procedural = index?.release.samples.find(({ task }) => task.task_id === id);
+  if (index && procedural) return <ProceduralSample sample={procedural} index={index} />;
   const sample = loadIndex().samples.find((item) => item.task_id === id);
   if (!sample) notFound();
   const detail = loadSample(sample);

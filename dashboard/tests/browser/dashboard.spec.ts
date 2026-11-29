@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { loadIndex, loadSample, verifyData } from "../../lib/data";
 import { loadResearchIndex } from "../../lib/research-data";
+import { loadProceduralDetail, verifyProcedural } from "../../lib/procedural-data";
 
 const prefix = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
@@ -64,7 +65,11 @@ test("mobile pages stay inside the viewport and every generated route resolves",
 
 test("renders the verified research index with frontend data parity", async ({ page }) => {
   const index = loadResearchIndex();
-  test.skip(!index, "Build with the local M15 research index to check data parity.");
+  if (process.env.POLICYSHIFT_REQUIRE_RESEARCH === "1") {
+    expect(index?.studies?.map((study) => study.study_id)).toEqual(["M14", "M14.2"]);
+  } else {
+    test.skip(!index, "Use the dedicated research-release job for required data parity.");
+  }
   if (!index) return;
   await page.goto(`${prefix}/`);
   await page.getByRole("navigation").getByRole("link", { name: "Research results" }).click();
@@ -95,8 +100,60 @@ test("renders the verified research index with frontend data parity", async ({ p
     ].map(String));
   }
   if (index.model_results.status === "review_pending") {
-    await expect(page.getByText(/withheld pending review/)).toBeVisible();
-    await expect(page.getByRole("table", { name: /outcomes by/ })).toHaveCount(0);
+    if (index.studies) {
+      for (const study of index.studies) {
+        await expect(page.getByRole("heading", { name: new RegExp(`^${study.study_id} `) })).toBeVisible();
+        if (study.status === "review_pending") {
+          await expect(page.getByRole("table", { name: `${study.study_id} study metrics` })).toHaveCount(0);
+        }
+      }
+    } else {
+      await expect(page.getByText(/withheld pending review/)).toBeVisible();
+      await expect(page.getByRole("table", { name: /outcomes by/ })).toHaveCount(0);
+    }
+  }
+});
+
+test("verifies procedural sample, graph, trajectory, Q14 and download parity", async ({ page, request }) => {
+  const index = verifyProcedural();
+  if (process.env.POLICYSHIFT_REQUIRE_RESEARCH === "1") {
+    expect(index?.release.samples).toHaveLength(12);
+  } else {
+    test.skip(!index, "Use the dedicated research-release job for procedural parity.");
+  }
+  if (!index) return;
+  expect(verifyProcedural("out/data-v2")).toEqual(index);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${prefix}/samples/`);
+  await page.getByRole("navigation", { name: "Dataset version" }).getByRole("link", { name: "Procedural v2" }).click();
+  await expect(page.getByRole("heading", { name: "Procedural v2 samples" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  const archive = await request.get(`${prefix}/data-v2/${index.archive.path}`);
+  expect(archive.ok()).toBe(true);
+  expect(createHash("sha256").update(await archive.body()).digest("hex")).toBe(index.archive.sha256);
+  for (const { task, status } of index.release.samples) {
+    const detail = loadProceduralDetail(task.task_id);
+    const response = await page.goto(`${prefix}/samples/${task.task_id}/`);
+    expect(response?.ok()).toBe(true);
+    await expect(page.getByRole("heading", { name: "Reviewer-only ground truth" })).toBeVisible();
+    const graph = page.getByRole("list", { name: "Policy v0 dependency graph" }).getByRole("listitem");
+    await expect(graph).toHaveCount(detail.spec.initial.items.length);
+    for (const [i, item] of detail.spec.initial.items.entries()) {
+      await expect(graph.nth(i)).toContainText(item.inputs.join(", "));
+      await expect(graph.nth(i)).toContainText(item.operation);
+    }
+    await expect(page.locator("#qa details")).toHaveCount(detail.qa.length);
+    await expect(page.locator("#qa [data-slot='badge']").last()).toHaveText(
+      status === "review_pending" ? "Review pending" : new RegExp(status.replaceAll("_", " "), "i"),
+    );
+    const trace = await request.get(`${prefix}/trajectories/${task.task_id}/`);
+    expect(trace.ok()).toBe(true);
+    expect(await trace.text()).toContain("Verified scripted reference");
+  }
+  for (const pair of index.release.pairs) {
+    await page.goto(`${prefix}/pairs/${pair.pair_id}/`);
+    await expect(page.getByRole("table", { name: "Procedural matched variants" }).getByRole("row")).toHaveCount(4);
+    await expect(page.getByRole("heading", { name: "Shared initial records" })).toBeVisible();
   }
 });
 

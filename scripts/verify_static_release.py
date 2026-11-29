@@ -53,6 +53,13 @@ def inspect(dashboard: Path, base_path: str) -> dict[str, int]:
     data = inventory(out / "data")
     if "index.json" not in data or data != inventory(dashboard / "public" / "data"):
         raise ValueError("The built data inventory or file digests differ from the projection.")
+    procedural = dashboard / "public" / "data-v2"
+    v2_count = 0
+    if procedural.exists() or (out / "data-v2").exists():
+        v2 = inventory(procedural)
+        if "index.json" not in v2 or v2 != inventory(out / "data-v2"):
+            raise ValueError("The procedural data inventory or digests differ from the projection.")
+        v2_count = len(v2)
 
     files = []
     for file in sorted(out.rglob("*")):
@@ -91,7 +98,7 @@ def inspect(dashboard: Path, base_path: str) -> dict[str, int]:
     return {
         "built_files": len(files),
         "built_bytes": sum(file.stat().st_size for file in files),
-        "data_files": len(data),
+        "data_files": len(data) + v2_count,
         "html_documents": len(pages),
         "link_occurrences": link_count,
         "anchor_occurrences": anchor_count,

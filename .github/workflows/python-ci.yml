@@ -81,3 +81,55 @@ jobs:
             pytest-results.xml
             artifacts/ci-m2-evaluation/*.json
             artifacts/ci-m4-evaluation/*/*.json
+
+  research-release:
+    runs-on: ubuntu-latest
+    env:
+      POLICYSHIFT_REQUIRE_RESEARCH: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.7.15'
+      - run: uv sync --locked
+      - name: Qualify synthetic approval paths
+        run: uv run --locked --offline pytest -q tests/integration/test_reviewer_m16.py
+      - name: Generate and verify procedural dataset and QA
+        run: |
+          mkdir -p artifacts/research-ci
+          uv run --locked --offline python -m policyshift.procedural build --config configs/generation/procedural-v2.json --output artifacts/research-ci/v2
+          uv run --locked --offline python -m policyshift.procedural qa --dataset artifacts/research-ci/v2 --output artifacts/research-ci/v2-qa
+          uv run --locked --offline python -m policyshift.procedural verify-qa --dataset artifacts/research-ci/v2 --qa artifacts/research-ci/v2-qa
+      - name: Generate both reviewer projections and the paired research index
+        run: |
+          uv run --locked --offline policyshift dataset build --config configs/generation/initial-v1.json --output artifacts/research-ci/v1
+          uv run --locked --offline policyshift qa run --dataset artifacts/research-ci/v1 --output artifacts/research-ci/v1-qa
+          uv run --locked --offline policyshift review prepare --dataset artifacts/research-ci/v1 --output artifacts/research-ci/v1-reviews
+          uv run --locked --offline policyshift export reviewer --draft --dataset artifacts/research-ci/v1 --qa artifacts/research-ci/v1-qa --reviews artifacts/research-ci/v1-reviews --output artifacts/research-ci/v1-draft
+          uv run --locked --offline policyshift export dashboard --reviewer artifacts/research-ci/v1-draft --output dashboard/public/data
+          uv run --locked --offline python -m policyshift.reviewer.procedural prepare --dataset artifacts/research-ci/v2 --qa artifacts/research-ci/v2-qa --output artifacts/research-ci/v2-reviews
+          uv run --locked --offline python -m policyshift.reviewer.procedural export --dataset artifacts/research-ci/v2 --qa artifacts/research-ci/v2-qa --records artifacts/research-ci/v2-reviews --output dashboard/public/data-v2
+          uv run --locked --offline python -m policyshift.reviewer.procedural verify --dataset artifacts/research-ci/v2 --qa artifacts/research-ci/v2-qa --output dashboard/public/data-v2
+          zip_sha=$(python -c "import json; print(json.load(open('dashboard/public/data-v2/index.json'))['archive']['sha256'])")
+          uv run --locked --offline python -m policyshift.reviewer.procedural verify-zip --archive dashboard/public/data-v2/reviewer-v2.zip --sha256 "$zip_sha"
+          uv run --locked --offline python -m policyshift.research dashboard --legacy-dataset artifacts/research-ci/v1 --legacy-qa artifacts/research-ci/v1-qa --procedural-dataset artifacts/research-ci/v2 --procedural-qa artifacts/research-ci/v2-qa --paired-studies --output artifacts/research-ci/index.json
+          echo "POLICYSHIFT_RESEARCH_INDEX=$GITHUB_WORKSPACE/artifacts/research-ci/index.json" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: dashboard/.node-version
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: dashboard/package.json
+      - run: pnpm install --frozen-lockfile
+        working-directory: dashboard
+      - run: pnpm test
+        working-directory: dashboard
+      - run: pnpm build
+        working-directory: dashboard
+      - run: pnpm exec playwright install --with-deps chromium
+        working-directory: dashboard
+      - name: Required research and procedural frontend parity
+        run: pnpm test:browser
+        working-directory: dashboard
+      - name: Independently verify static files, links and downloads
+        run: uv run --locked --offline python scripts/verify_static_release.py

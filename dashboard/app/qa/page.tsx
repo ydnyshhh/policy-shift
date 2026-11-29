@@ -1,4 +1,5 @@
 import { TaskQa } from "../../components/task-qa";
+import { DatasetViews } from "../../components/procedural";
 import { Card, PageTitle, ReadinessNotice } from "../../components/ui";
 import { loadIndex, loadSample } from "../../lib/data";
 import { executed, gateLabels, ratio } from "../../lib/metrics";
@@ -12,6 +13,7 @@ export default function Quality() {
     return { sample, receipts, downloads, review };
   });
   return <>
+    <DatasetViews current="1.0" legacy="/qa/" />
     <PageTitle title="QA results" description="Review the automated gates and the manual review status of the local draft." />
     <ReadinessNotice index={index} />
     <Card className="qa-table-card">

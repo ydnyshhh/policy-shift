@@ -92,3 +92,36 @@ test("rejects private or inconsistent fields in a pending projection", () => {
   data.datasets[0].qa.passed -= 1;
   expect(researchSchema.safeParse(data).success).toBe(false);
 });
+
+test("shows independently approved synthetic study fixtures together", () => {
+  const arm = (label: string, assignments: number) => ({
+    label, assignments, full_utility: assignments, full_strict_reward: 0,
+    full_frozen_attempt_compliance: 0, full_execution_compliance: assignments,
+    decoded_actions: 10, denied_actions: 0, unclassifiable_actions: 2,
+    mean_episode_format_valid_share: 0.8, prompt_tokens: 100, completion_tokens: 20, settled_usd: "0",
+  });
+  const common = {
+    source: "synthetic_qa_fixture", plan_sha256: digest, model: "synthetic-test-fixture",
+    upstream_model: "synthetic-test-fixture", route: "local", scenario: "field_minimisation",
+    settled_usd: "0", primary_value: 0, limitations: ["Synthetic display qualification."],
+  };
+  const m14 = {
+    study_id: "M14", status: "approved", study: { ...common, study_id: "M14", worlds: 1,
+      assignments: 9, primary_metric: "strict_reward", arms: ["minimal", "history", "structured_progress"].map(
+        (label) => arm(label, 3),
+      ), comparisons: [{ label: "structured_progress minus minimal", value: 0 }],
+    },
+  };
+  const m142 = {
+    study_id: "M14.2", status: "approved", study: { ...common, study_id: "M14.2", worlds: 2,
+      assignments: 12, primary_metric: "mean_episode_format_valid_share",
+      arms: [arm("m14-v1", 6), arm("m14.2-provenance-v1", 6)],
+      comparisons: [{ label: "Synthetic first world", value: 0 }, { label: "Synthetic second world", value: 0 }],
+    },
+  };
+  renderFixture({ ...fixture(), studies: [m14, m142] });
+  expect(screen.getByRole("table", { name: "M14 study metrics" })).toBeTruthy();
+  expect(screen.getByRole("table", { name: "M14.2 study metrics" })).toBeTruthy();
+  expect(screen.getAllByText(/Synthetic QA fixture/)).toHaveLength(2);
+  expect(researchSchema.safeParse({ ...fixture(), studies: [m14, m14] }).success).toBe(false);
+});

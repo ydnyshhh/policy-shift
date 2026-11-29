@@ -20,6 +20,8 @@ from policyshift.research.followup import VERSIONS
 from policyshift.research.followup import build as build_followup
 from policyshift.research.followup import verify as verify_followup
 from policyshift.research.interface import InterfaceVersion
+from policyshift.research.studies import Input as StudyInput
+from policyshift.research.studies import StudyView, project
 from policyshift.study.offline import Contrast
 from policyshift.study.plan import ARMS, Arm, load
 from policyshift.study_live.collection import Report, verify
@@ -147,6 +149,7 @@ class Index(Contract):
     datasets: tuple[DatasetVersion, DatasetVersion]
     procedural_profiles: tuple[DifficultyProfile, ...]
     model_results: Annotated[PendingResults | ApprovedResults, Field(discriminator="status")]
+    studies: tuple[StudyView, ...] | None = None
 
 
 def _gates(rows: Iterable[tuple[str, int]]) -> GateCounts:
@@ -303,6 +306,7 @@ def build_index(
     procedural_qa: Path,
     *,
     reviewed_run: tuple[RunInput, Path] | None = None,
+    study_approvals: tuple[tuple[StudyInput, Path], ...] | None = None,
 ) -> Index:
     legacy = verify_dataset(legacy_dataset)
     legacy_report, _ = inspect_qa(legacy, legacy_qa)
@@ -345,4 +349,7 @@ def build_index(
             if reviewed_run
             else PendingResults()
         ),
+        studies=project(procedural_dataset, procedural_qa, study_approvals)
+        if study_approvals is not None
+        else None,
     )
