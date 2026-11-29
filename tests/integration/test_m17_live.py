@@ -22,6 +22,7 @@ from policyshift.m17_live import (
     request199,
     request215,
     request233,
+    request234,
 )
 from policyshift.m17_live.collection import (
     Launch,
@@ -1414,6 +1415,81 @@ def test_request_233_preserves_prefix_and_finishes_all_assignments(
     )
     assert first.request_sha256 == recovered.proposal.request_sha256
     assert (parent / "journal.sqlite3").read_bytes() == before
+
+
+def test_request_234_applies_only_matching_late_receipt_and_finishes_phase(
+    inputs, runner, tmp_path
+):
+    plan, cases = inputs
+    client = runner("pending233")
+    root = tmp_path / "stopped-233"
+    collect(
+        plan,
+        cases,
+        root,
+        client,
+        preflight(plan, client),
+        clock=lambda: client.now,
+        pause=client.wait,
+    )
+    journal_bytes = (root / "journal.sqlite3").read_bytes()
+    report, launch, state = _initial_replay(plan, cases, root)
+    assert (report.dispatch_markers, report.logical_actions) == (233, 232)
+    assert report.ending.reason == request234.STOP_REASON
+    client.fault = ""
+    late = client.lookups("gen-m17-test-233")[-1].receipt
+    assert late is not None
+    receipt = Receipt(generation=late)
+    with pytest.raises(PackError, match="exactly one unapplied"):
+        request234._restore(plan, state, receipt.model_copy(update={"cancelled": True}))
+    with pytest.raises(CollectionBlocked):
+        request234._restore(plan, state, Receipt(generation=client.controls[0]))
+    recovered = request234._restore(plan, state, receipt)
+    assert recovered.physical == state.logical == 233 and state.held == 0
+    assert recovered.step_sha256 is not None
+    with pytest.raises(PackError, match="exactly one unapplied"):
+        request234._restore(plan, state, receipt)
+
+    evidence = preflight(plan, client, prior=state.settled)
+    suffix_launch = launch.model_copy(
+        update={"preflight": evidence, "preflight_sha256": digest(encode(evidence))}
+    )
+    row = plan.ordered[state.position]
+    first_sha = digest(request234._worker(state, cases, suffix_launch, row).request(plan))
+    with request234._db(tmp_path / "suffix", fresh=True) as db:
+        end = request234._drive(
+            db,
+            plan,
+            cases,
+            client,
+            suffix_launch,
+            state,
+            lambda: client.now,
+            client.wait,
+            None,
+            first_request_sha256=first_sha,
+        )
+        assert db.execute("select min(physical), max(physical) from turn").fetchone() == (234, 567)
+    assert end.reason == "complete" and client.requests == 567
+    assert (root / "journal.sqlite3").read_bytes() == journal_bytes
+
+
+def test_request_234_waits_for_late_receipt_using_only_get(runner, monkeypatch):
+    client = runner("")
+    original = client._request
+
+    def delay_receipt(path, *, body=None, authenticated=True):
+        assert path.startswith("/generation?") and body is None
+        if client.now < 600:
+            raise ProviderHTTPFailure(404, {"status": 404})
+        return original(path, body=body, authenticated=authenticated)
+
+    monkeypatch.setattr(client, "_request", delay_receipt)
+    transport = request234._ReceiptWait(client, lambda _: None, lambda: client.now, client.wait)
+    events = transport.lookups(client.control_ids[0])
+    assert len(events) == 9 and all(event.outcome == "pending" for event in events[:-1])
+    assert events[-1].receipt == client.controls[0] and events[-1].elapsed_ms == 715000
+    assert client.requests == 0
 
 
 @pytest.mark.parametrize("fault", ["none", "old_id", "drift", "incompatible"])
