@@ -53,7 +53,8 @@ from policyshift.study_live.settlement import (
     validate_settlement,
 )
 
-APPROVED: str | None = None
+# The owner's explicit approval binds this exact prepared proposal digest.
+APPROVED: str | None = "26e2f556d70fe07e5fd3a814cacc02fc5694bffaa85f1fcaeba7f2acd6eb515f"
 STOPPED_REQUEST = 161
 SETTLED_ACTIONS = 22
 RECEIPT = ROOT / "followup-request-161-read-only-20261129T054443389034Z.json"
