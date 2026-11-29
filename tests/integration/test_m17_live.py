@@ -21,6 +21,7 @@ from policyshift.m17_live import (
     request169,
     request199,
     request215,
+    request233,
 )
 from policyshift.m17_live.collection import (
     Launch,
@@ -1352,6 +1353,67 @@ def test_request_215_preserves_the_entire_prefix_and_starts_with_the_bound_body(
     assert [p for p, _ in rows] == [215, 216]
     assert Turn.model_validate_json(rows[0][1]).request_sha256 == proposal.request_sha256
     assert (parent / "journal.sqlite3").read_bytes() == original
+
+
+def test_request_233_preserves_prefix_and_finishes_all_assignments(
+    inputs, runner, tmp_path, monkeypatch
+):
+    plan, cases = inputs
+    client = runner("")
+    regular_billing = client.billing
+
+    def drifting_billing():
+        sample = regular_billing()
+        if client.requests >= 232:
+            return sample.model_copy(update={"account_usage_usd": sample.account_usage_usd + 1})
+        return sample
+
+    monkeypatch.setattr(client, "billing", drifting_billing)
+    parent = tmp_path / "parent-232"
+    collect(
+        plan,
+        cases,
+        parent,
+        client,
+        preflight(plan, client),
+        clock=lambda: client.now,
+        pause=client.wait,
+    )
+    before = (parent / "journal.sqlite3").read_bytes()
+    original, launch, prefix = _initial_replay(plan, cases, parent)
+    assert original.logical_actions == client.requests == 232
+    recovery = request233._recover(plan, cases, launch, prefix)
+    assert recovery.proposal.next_physical == 233
+    client.usage = 0
+    monkeypatch.setattr(client, "billing", regular_billing)
+
+    def qualify(plan, inference, history, *, prior, reconciled, anchor, record):
+        assert anchor == recovery.proposal.anchor
+        transport = request56.PrecisionClient(inference, record)
+        evidence = preflight(plan, transport, prior=prior)
+        assert transport.billing() == evidence.after
+        return transport, evidence
+
+    monkeypatch.setattr(request233.dedicated, "qualify", qualify)
+    target = tmp_path / "child-233"
+    monkeypatch.setattr(request233, "TARGET", target)
+    request233._collect(
+        plan, cases, recovery, client, client, clock=lambda: client.now, pause=client.wait
+    )
+    _, launch, prefix = _initial_replay(plan, cases, parent)
+    recovered = request233._recover(plan, cases, launch, prefix)
+    report = request233.verify_segment(plan, cases, recovered)
+    assert report.ending.reason == "complete" and report.account_reconciled
+    assert report.logical_actions == report.dispatch_markers == client.requests == 567
+    assert len(report.trace) == 24 and all(row.score.reward == 1 for row in report.trace)
+    assert [
+        entry for trace in report.trace for entry in trace.entries if entry.physical <= 232
+    ] == [entry for trace in original.trace for entry in trace.entries]
+    first = next(
+        entry for trace in report.trace for entry in trace.entries if entry.physical == 233
+    )
+    assert first.request_sha256 == recovered.proposal.request_sha256
+    assert (parent / "journal.sqlite3").read_bytes() == before
 
 
 @pytest.mark.parametrize("fault", ["none", "old_id", "drift", "incompatible"])
