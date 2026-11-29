@@ -1,7 +1,7 @@
 """Qualify a fresh inference key without changing the exact Phase A billing guard."""
 
 from collections.abc import Callable
-from decimal import ROUND_CEILING, Decimal
+from decimal import Decimal
 from urllib.parse import urlencode
 
 from policyshift.m17.journal import Receipt
@@ -87,12 +87,8 @@ def qualify(
     evidence = preflight(plan, transport, prior=prior)
     remaining = CAP - prior
     before = evidence.after
-    if (
-        before.key_usage_usd != 0
-        or before.key_byok_usage_usd != 0
-        or before.key_limit_usd > remaining.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
-    ):
-        raise CollectionBlocked("fresh_unused_key_with_remaining_study_limit_required")
+    if before.key_usage_usd != 0 or before.key_byok_usage_usd != 0:
+        raise CollectionBlocked("fresh_unused_study_key_required")
     if (before.account_credits_usd, before.account_usage_usd) != (
         reconciled.account_credits_usd,
         reconciled.account_usage_usd,

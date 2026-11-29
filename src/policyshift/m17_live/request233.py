@@ -48,7 +48,7 @@ from policyshift.smoke.collector import CollectionBlocked
 from policyshift.study_live.settlement import Generation
 
 TARGET = ROOT / "phase-a-from-request-233"
-PACKET = ROOT / "phase-a-request-233-proposal"
+PACKET = ROOT / "phase-a-request-233-proposal-v2"
 AUDIT = ROOT / "phase-a-request-215-post-stop-billing.json"
 AUDIT_SHA = "05d2196690bb3da246209e476687b0f1796f3c1faefa941f3b7eb6d96d6e8129"
 PARENT_JOURNAL = "ab9bbda0e39d4173086b524b6b3fc79e61fb80d8654adaa8e3da686436da0aa6"
@@ -58,7 +58,7 @@ KEY_ENV = "OPENROUTER_M17_API_KEY"
 
 
 class Proposal(Contract):
-    schema_version: str = "m17-request-233-dedicated-1"
+    schema_version: str = "m17-request-233-dedicated-2"
     review_status: str = "review_pending"
     source: Source
     launcher_sha256: Digest

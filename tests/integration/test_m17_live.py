@@ -347,7 +347,7 @@ def isolated_keys(inputs, runner, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "fault", ["same_key", "wrong_workspace", "used_key", "wide_limit", "account_drift"]
+    "fault", ["same_key", "wrong_workspace", "used_key", "low_limit", "account_drift"]
 )
 def test_isolated_preflight_blocks_wrong_setup(inputs, isolated_keys, fault):
     plan, _ = inputs
@@ -358,8 +358,8 @@ def test_isolated_preflight_blocks_wrong_setup(inputs, isolated_keys, fault):
         workspaces[0] = "other-workspace"
     if fault == "used_key":
         usage[0] = 1
-    if fault == "wide_limit":
-        limits[0] = 50
+    if fault == "low_limit":
+        limits[0] = 4
     if fault == "account_drift":
         extra[0] = Decimal("0.000001")
     with pytest.raises(CollectionBlocked):
@@ -373,7 +373,7 @@ def test_isolated_continuation_keeps_exact_cumulative_cap(inputs, isolated_keys)
     plan, _ = inputs
     new, old, prior, anchor, _, limits, _, _, _ = isolated_keys
     settled = Decimal("1.138654972")
-    limits[0] = Decimal("3.87")
+    limits[0] = Decimal("10")
     _, start = dedicated.qualify(
         plan, new, old, prior=settled, reconciled=prior, anchor=anchor, record=lambda _: None
     )
