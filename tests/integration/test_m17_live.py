@@ -14,6 +14,7 @@ from policyshift.dataset import PackError
 from policyshift.m17.journal import Receipt
 from policyshift.m17.plan import build_plan, encode
 from policyshift.m17_live import (
+    dedicated,
     request51,
     request56,
     request56_attributed,
@@ -280,6 +281,143 @@ def test_full_phase_a_launcher_and_read_only_replay(inputs, runner, tmp_path):
     assert digest(journal.read_bytes()) != before
     with pytest.raises(PackError):
         verify_run(plan, cases, root)
+
+
+@pytest.fixture
+def isolated_keys(inputs, runner, monkeypatch):
+    plan, _ = inputs
+    inference = runner("delay")
+    history = SyntheticHTTP(plan)
+    history.usage = 20
+    reconciled = history.billing()
+    monkeypatch.setattr(dedicated, "historical_controls", lambda path: history.controls)
+    anchor = Receipt(generation=history.controls[0])
+    key_usage = [0, history.usage]
+    key_limits = [5, 50]
+    workspaces = ["original-workspace", "original-workspace"]
+    labels = ["isolated", "shared"]
+    external_usd = [Decimal(0)]
+    calls = []
+
+    def configure(client, slot):
+        original = client._request
+
+        def request(path, *, body=None, authenticated=True):
+            calls.append((slot, path))
+            if slot == 1 and body is not None:
+                pytest.fail("The historical key received a model POST.")
+            reply = original(path, body=body, authenticated=authenticated)
+            if path == "/key":
+                data = reply["data"]
+                usage = Decimal(key_usage[slot] + (inference.usage if slot == 0 else 0)) / 10000
+                data.update(
+                    label=labels[slot],
+                    workspace_id=workspaces[slot],
+                    organization_id=None,
+                    is_provisioning_key=False,
+                    usage=usage,
+                    limit=key_limits[slot],
+                    limit_remaining=key_limits[slot]
+                    - usage
+                    + client.remaining_offset(client.requests),
+                )
+            if path == "/credits":
+                assert slot == 1
+                reply["data"]["total_usage"] += Decimal(inference.usage) / 10000 + external_usd[0]
+            if path.startswith("/generation?id="):
+                assert (path.split("=", 1)[1] in history.control_ids) == (slot == 1)
+            return reply
+
+        monkeypatch.setattr(client, "_request", request)
+
+    configure(inference, 0)
+    configure(history, 1)
+    return (
+        inference,
+        history,
+        reconciled,
+        anchor,
+        key_usage,
+        key_limits,
+        workspaces,
+        calls,
+        external_usd,
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["same_key", "wrong_workspace", "used_key", "wide_limit", "account_drift"]
+)
+def test_isolated_preflight_blocks_wrong_setup(inputs, isolated_keys, fault):
+    plan, _ = inputs
+    new, old, prior, anchor, usage, limits, workspaces, calls, extra = isolated_keys
+    if fault == "same_key":
+        old = new
+    if fault == "wrong_workspace":
+        workspaces[0] = "other-workspace"
+    if fault == "used_key":
+        usage[0] = 1
+    if fault == "wide_limit":
+        limits[0] = 50
+    if fault == "account_drift":
+        extra[0] = Decimal("0.000001")
+    with pytest.raises(CollectionBlocked):
+        dedicated.qualify(
+            plan, new, old, prior=Decimal(0), reconciled=prior, anchor=anchor, record=lambda _: None
+        )
+    assert (0, "/chat/completions") not in calls and old.requests == new.requests == 0
+
+
+def test_isolated_continuation_keeps_exact_cumulative_cap(inputs, isolated_keys):
+    plan, _ = inputs
+    new, old, prior, anchor, _, limits, _, _, _ = isolated_keys
+    settled = Decimal("1.138654972")
+    limits[0] = Decimal("3.87")
+    _, start = dedicated.qualify(
+        plan, new, old, prior=settled, reconciled=prior, anchor=anchor, record=lambda _: None
+    )
+    last_admissible = Decimal(5) - plan.historical_request_reserve_usd
+    assert _fits(plan, start.after, last_admissible, settled)
+    assert not _fits(plan, start.after, last_admissible + Decimal("0.000000001"), settled)
+
+    limits[0] = Decimal("3.861345028")
+    new.remaining_offset = lambda _: Decimal("-0.000000000000000001")
+    with pytest.raises(CollectionBlocked, match="raw_study_key_headroom"):
+        dedicated.qualify(
+            plan, new, old, prior=settled, reconciled=prior, anchor=anchor, record=lambda _: None
+        )
+    assert old.requests == new.requests == 0
+
+
+@pytest.mark.parametrize("outside_usage", [False, True])
+def test_isolated_collection_completes_or_stops_on_account_drift(
+    inputs, isolated_keys, tmp_path, outside_usage
+):
+    plan, cases = inputs
+    new, old, prior, anchor, _, _, _, calls, extra = isolated_keys
+    samples = []
+    transport, start = dedicated.qualify(
+        plan, new, old, prior=Decimal(0), reconciled=prior, anchor=anchor, record=samples.append
+    )
+    assert len(samples) == 3 and old.requests == new.requests == 0
+
+    def pause(delay):
+        new.wait(delay)
+        if outside_usage and new.requests == 1:
+            extra[0] = Decimal("0.003705000")
+
+    root = tmp_path / "isolated"
+    collect(plan, cases, root, transport, start, clock=lambda: new.now, pause=pause)
+    report = verify_run(plan, cases, root)
+    assert old.requests == 0
+    assert calls.count((0, "/chat/completions")) == report.logical_actions
+    assert report.held_usd == 0
+    if outside_usage:
+        assert report.ending.reason == "unattributed_usage_or_billing_change"
+        assert report.logical_actions == 1 and not report.account_reconciled
+    else:
+        assert report.ending.reason == "complete" and report.account_reconciled
+        assert report.logical_actions == 567 and all(row.score.reward == 1 for row in report.trace)
 
 
 @pytest.mark.parametrize("fault", ["pricing", "credit", "key"])
