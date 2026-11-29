@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from pydantic import ValidationError
@@ -11,8 +12,10 @@ from policyshift.procedural.pack import build, load_config, pairs_for, verify, w
 from policyshift.procedural.qa import run_qa, verify_qa
 from policyshift.procedural.reference import action, run_reference
 from policyshift.procedural.runtime import Episode, Session, Simple
-from policyshift.procedural.spec import VARIANTS, Spec, dependencies
+from policyshift.procedural.spec import VARIANTS, Spec, dependencies, digest
+from policyshift.qa_archive import make_archive
 from policyshift.qa_models import GATES
+from policyshift.reviewer import procedural, supplement
 
 CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "generation"
 
@@ -221,6 +224,34 @@ def test_full_qualification_replays_references_and_saved_qa_fixtures(pack, tmp_p
     assert tuple(summary.by_gate) == GATES
     assert all(counts["passed"] == 120 for counts in summary.by_gate.values())
     assert verify_qa(dataset, output) == summary
+    evidence = procedural.load_evidence(dataset, output)
+    records = tmp_path / "reviews"
+    procedural.prepare(evidence, records)
+    base = tmp_path / "reviewer"
+    index = procedural.export(evidence, records, base)
+    reviewer_zip = base / index.archive.path
+    target = tmp_path / "supplement"
+    extra = supplement.export(reviewer_zip, index.archive.sha256, output, target)
+    extra_zip = target / extra.archive.path
+    manifest = supplement.verify(
+        reviewer_zip, index.archive.sha256, extra_zip, extra.archive.sha256
+    )
+    assert len(manifest.task_ids) == 12
+    assert manifest.pack_level_receipt.path == "reviewer-preview.zip"
+    paths = {ref.path for ref in manifest.artifacts}
+    assert "reviewer-preview.zip" not in paths
+    assert "action-schema.json" in paths
+    assert {f"evaluations/{task_id}.json" for task_id in manifest.task_ids} <= paths
+    with ZipFile(extra_zip) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    wrong = next(path for path in paths if path.endswith("/wrong-amount.json"))
+    entries[wrong] = b"{}"
+    tampered = tmp_path / "tampered.zip"
+    tampered.write_bytes(make_archive(entries))
+    with pytest.raises(PackError, match="receipt hash or size mismatch"):
+        supplement.verify(
+            reviewer_zip, index.archive.sha256, tampered, digest(tampered.read_bytes())
+        )
     case = selected(pack, "department_report", "restored")
     original = output / "episodes" / case.task.task_id / "reference.json"
     episode = Episode.model_validate_json(original.read_bytes())

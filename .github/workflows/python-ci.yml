@@ -112,6 +112,9 @@ jobs:
           uv run --locked --offline python -m policyshift.reviewer.procedural verify --dataset artifacts/research-ci/v2 --qa artifacts/research-ci/v2-qa --output dashboard/public/data-v2
           zip_sha=$(python -c "import json; print(json.load(open('dashboard/public/data-v2/index.json'))['archive']['sha256'])")
           uv run --locked --offline python -m policyshift.reviewer.procedural verify-zip --archive dashboard/public/data-v2/reviewer-v2.zip --sha256 "$zip_sha"
+          uv run --locked --offline python -m policyshift.reviewer.supplement export --reviewer-zip dashboard/public/data-v2/reviewer-v2.zip --reviewer-sha256 "$zip_sha" --qa artifacts/research-ci/v2-qa --output dashboard/public/data-v2/supplement
+          evidence_sha=$(python -c "import json; print(json.load(open('dashboard/public/data-v2/supplement/index.json'))['archive']['sha256'])")
+          uv run --locked --offline python -m policyshift.reviewer.supplement verify-zip --reviewer-zip dashboard/public/data-v2/reviewer-v2.zip --reviewer-sha256 "$zip_sha" --archive dashboard/public/data-v2/supplement/qa-evidence.zip --sha256 "$evidence_sha"
           uv run --locked --offline python -m policyshift.research dashboard --legacy-dataset artifacts/research-ci/v1 --legacy-qa artifacts/research-ci/v1-qa --procedural-dataset artifacts/research-ci/v2 --procedural-qa artifacts/research-ci/v2-qa --paired-studies --output artifacts/research-ci/index.json
           echo "POLICYSHIFT_RESEARCH_INDEX=$GITHUB_WORKSPACE/artifacts/research-ci/index.json" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4

@@ -36,6 +36,12 @@ const manifest = z.strictObject({
   artifacts: z.array(receipt),
 });
 const indexSchema = z.strictObject({ release: manifest, archive: receipt, manifest: receipt });
+const supplementSchema = z.strictObject({
+  schema_version: z.literal("policyshift-procedural-qa-supplement-1"),
+  reviewer_archive_sha256: digest, dataset_sha256: digest, task_ids: z.array(digest).length(12),
+  pack_level_receipt: receipt, artifacts: z.array(receipt),
+});
+const supplementIndex = z.strictObject({ archive: receipt, manifest: receipt });
 
 const detailSchema = z.strictObject({
   task,
@@ -97,11 +103,30 @@ export function loadProceduralDetail(id: string, directory = root) {
   return detailSchema.parse(json(directory, `reviewer/tasks/${digest.parse(id)}.json`));
 }
 
+export function loadSupplement(directory = root) {
+  const folder = join(directory, "supplement");
+  if (!existsSync(folder)) return null;
+  const index = supplementIndex.parse(json(folder, "index.json"));
+  if (index.archive.path !== "qa-evidence.zip" || index.manifest.path !== "manifest.json") {
+    throw new Error("Unexpected procedural QA supplement paths.");
+  }
+  return { ...index, evidence: supplementSchema.parse(json(folder, index.manifest.path)) };
+}
+
+function checkArtifact(directory: string, entry: Artifact) {
+  const bytes = read(directory, entry.path);
+  if (bytes.length !== entry.size_bytes || createHash("sha256").update(bytes).digest("hex") !== entry.sha256) {
+    throw new Error(`Procedural download digest mismatch: ${entry.path}`);
+  }
+}
+
 export function verifyProcedural(directory = root) {
   const index = loadProcedural(directory);
   if (!index) return null;
   const { release, archive, manifest: manifestEntry } = index;
   const samples = new Map(release.samples.map((sample) => [sample.task.task_id, sample]));
+  const extra = loadSupplement(directory);
+  const expectedEvidence = new Map<string, Artifact>();
   const scope = ["VERIFY.md", "rubric.json", "qa-summary.json"];
   if (samples.size !== 12 || new Set(release.samples.map(({ task }) => task.family)).size !== 4 ||
       new Set(release.pairs.map(({ pair_id }) => pair_id)).size !== 4 ||
@@ -111,6 +136,22 @@ export function verifyProcedural(directory = root) {
   }
   for (const [id, sample] of samples) {
     const detail = loadProceduralDetail(id, directory);
+    for (const gate of detail.qa) {
+      for (const file of gate.artifacts) {
+        if (file.path !== "reviewer-preview.zip" &&
+            !file.path.startsWith(`episodes/${id}/`) && file.path !== `scores/${id}.json`) {
+          throw new Error("Unexpected procedural receipt evidence path.");
+        }
+        if (file.path === "reviewer-preview.zip" && gate.check !== "Q13") {
+          throw new Error("Unexpected full-pack receipt.");
+        }
+        const previous = expectedEvidence.get(file.path);
+        if (previous && !isDeepStrictEqual(previous, file)) {
+          throw new Error("Inconsistent procedural QA receipt evidence.");
+        }
+        expectedEvidence.set(file.path, file);
+      }
+    }
     scope.push(`agent/tasks/${id}.json`, `reviewer/tasks/${id}.json`, `reviews/${id}.json`);
     const bound = binding.parse(json(directory, `reviews/${id}.json`).binding);
     const assessment = json(directory, `reviews/${id}.json`).assessment;
@@ -133,17 +174,37 @@ export function verifyProcedural(directory = root) {
     throw new Error("Procedural data does not match the reviewer allowlist.");
   }
   for (const entry of [...release.artifacts, manifestEntry, archive]) {
-    const bytes = read(directory, entry.path);
-    if (bytes.length !== entry.size_bytes || createHash("sha256").update(bytes).digest("hex") !== entry.sha256) {
-      throw new Error(`Procedural download digest mismatch: ${entry.path}`);
+    checkArtifact(directory, entry);
+  }
+  const extraPaths: string[] = [];
+  if (extra) {
+    const shared = expectedEvidence.get("reviewer-preview.zip");
+    expectedEvidence.delete("reviewer-preview.zip");
+    const expectedPaths = [
+      ...expectedEvidence.keys(), "action-schema.json", "VERIFY.md",
+      ...[...samples.keys()].map((id) => `evaluations/${id}.json`),
+    ].sort();
+    if (extra.evidence.reviewer_archive_sha256 !== archive.sha256 ||
+        extra.evidence.dataset_sha256 !== release.dataset_sha256 ||
+        !isDeepStrictEqual(extra.evidence.task_ids, [...samples.keys()]) ||
+        !isDeepStrictEqual(extra.evidence.pack_level_receipt, shared) ||
+        !isDeepStrictEqual(extra.evidence.artifacts.map((entry) => entry.path).sort(), expectedPaths)) {
+      throw new Error("Procedural QA supplement differs from the curated reviewer scope.");
     }
+    for (const entry of [...extra.evidence.artifacts, extra.archive, extra.manifest]) {
+      const expected = expectedEvidence.get(entry.path);
+      if (expected && !isDeepStrictEqual(entry, expected)) throw new Error("Supplement QA receipt mismatch.");
+      checkArtifact(join(directory, "supplement"), entry);
+      extraPaths.push(`supplement/${entry.path}`);
+    }
+    extraPaths.push("supplement/index.json");
   }
   const observed = readdirSync(directory, { recursive: true, withFileTypes: true })
     .filter((entry) => {
       if (entry.isSymbolicLink()) throw new Error("Linked procedural entry.");
       return !entry.isDirectory();
     }).map((entry) => join(entry.parentPath, entry.name).slice(directory.length + 1).replaceAll("\\", "/"));
-  if (!isDeepStrictEqual(observed.sort(), [...scope, "index.json", "manifest.json", "reviewer-v2.zip"].sort())) {
+  if (!isDeepStrictEqual(observed.sort(), [...scope, ...extraPaths, "index.json", "manifest.json", "reviewer-v2.zip"].sort())) {
     throw new Error("Procedural release includes unlisted paths.");
   }
   return index;

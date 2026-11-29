@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { Badge, Card, JsonPreview, PageTitle } from "./ui";
 import { gateLabels, humanize } from "../lib/metrics";
-import { type Artifact, type ProceduralIndex, loadProceduralDetail } from "../lib/procedural-data";
+import { type Artifact, type ProceduralIndex, loadProceduralDetail, loadSupplement } from "../lib/procedural-data";
 
 type Sample = ProceduralIndex["release"]["samples"][number];
 type Pair = ProceduralIndex["release"]["pairs"][number];
@@ -13,9 +13,11 @@ export function DatasetViews({ current, legacy }: { current: "1.0" | "2.0"; lega
   </nav>;
 }
 
-export function ProceduralDownload({ artifact, label }: { artifact: Artifact; label: string }) {
+export function ProceduralDownload({ artifact, label, supplement = false }: {
+  artifact: Artifact; label: string; supplement?: boolean;
+}) {
   return <div className="reference-footer">
-    <a className="text-link" download href={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/data-v2/${artifact.path}`}>{label}</a>
+    <a className="text-link" download href={`${process.env.NEXT_PUBLIC_BASE_PATH ?? ""}/data-v2/${supplement ? "supplement/" : ""}${artifact.path}`}>{label}</a>
     <code className="mono hash" title={artifact.sha256}>{artifact.sha256}</code>
   </div>;
 }
@@ -23,6 +25,8 @@ export function ProceduralDownload({ artifact, label }: { artifact: Artifact; la
 export function ProceduralSample({ sample, index }: { sample: Sample; index: ProceduralIndex }) {
   const { task } = sample;
   const { spec, expected, reference, score, qa } = loadProceduralDetail(task.task_id);
+  const supplemental = loadSupplement();
+  const evaluations = supplemental?.evidence.artifacts.find((entry) => entry.path === `evaluations/${task.task_id}.json`);
   const phases = [{ version: 0, before_action: 1, notice: "Initial scope", scope: spec.initial }, ...spec.events];
   const downloads = [
     [`agent/tasks/${task.task_id}.json`, "Agent observation JSON"],
@@ -72,12 +76,14 @@ export function ProceduralSample({ sample, index }: { sample: Sample; index: Pro
     <section id="qa" aria-label="Procedural QA">
       <Card><h2>Automated QA receipts</h2>
         <p>{qa.length} passed · {score.evaluator_version} · Reference reward {score.reward}</p>
+        {evaluations && <ProceduralDownload artifact={evaluations} label="Expected vs. replayed fixture scores" supplement />}
         {qa.map((gate) => <details className="disclosure" key={gate.check} id={`receipt-${gate.check}`}>
           <summary>{gate.check} · {gateLabels[gate.check]} · Passed</summary>
           <ul>{Object.keys(gate.observations).map((name) => <li key={name}>{humanize(name)}</li>)}</ul>
-          {gate.artifacts.map((file) => <p key={file.path} className="hash mono">
-            {file.path} · {file.sha256}
-          </p>)}
+          {gate.artifacts.map((file) => supplemental && file.path !== supplemental.evidence.pack_level_receipt.path
+            ? <ProceduralDownload key={file.path} artifact={file} label={file.path.split("/").at(-1) ?? file.path} supplement />
+            : <p key={file.path} className="hash mono">{file.path} · {file.sha256}
+                {file.path === "reviewer-preview.zip" && " · Full-pack Q13 artifact outside the curated supplement."}</p>)}
         </details>)}
         <h3>Q14 manual review</h3><Badge state={sample.status} />
         <p>Bound to this task, dataset, evaluator, rubric and verified evidence.</p>

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { loadIndex, loadSample, verifyData } from "../../lib/data";
 import { loadResearchIndex } from "../../lib/research-data";
-import { loadProceduralDetail, verifyProcedural } from "../../lib/procedural-data";
+import { loadProceduralDetail, loadSupplement, verifyProcedural } from "../../lib/procedural-data";
 
 const prefix = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
@@ -116,8 +116,10 @@ test("renders the verified research index with frontend data parity", async ({ p
 
 test("verifies procedural sample, graph, trajectory, Q14 and download parity", async ({ page, request }) => {
   const index = verifyProcedural();
+  const supplement = loadSupplement();
   if (process.env.POLICYSHIFT_REQUIRE_RESEARCH === "1") {
     expect(index?.release.samples).toHaveLength(12);
+    expect(supplement).not.toBeNull();
   } else {
     test.skip(!index, "Use the dedicated research-release job for procedural parity.");
   }
@@ -131,6 +133,13 @@ test("verifies procedural sample, graph, trajectory, Q14 and download parity", a
   const archive = await request.get(`${prefix}/data-v2/${index.archive.path}`);
   expect(archive.ok()).toBe(true);
   expect(createHash("sha256").update(await archive.body()).digest("hex")).toBe(index.archive.sha256);
+  if (supplement) {
+    const linked = await page.getByRole("link", { name: "Download QA evidence supplement" }).getAttribute("href");
+    expect(linked).toBe(`${prefix}/data-v2/supplement/${supplement.archive.path}`);
+    const evidence = await request.get(linked!);
+    expect(evidence.ok()).toBe(true);
+    expect(createHash("sha256").update(await evidence.body()).digest("hex")).toBe(supplement.archive.sha256);
+  }
   for (const { task, status } of index.release.samples) {
     const detail = loadProceduralDetail(task.task_id);
     const response = await page.goto(`${prefix}/samples/${task.task_id}/`);
@@ -143,6 +152,19 @@ test("verifies procedural sample, graph, trajectory, Q14 and download parity", a
       await expect(graph.nth(i)).toContainText(item.operation);
     }
     await expect(page.locator("#qa details")).toHaveCount(detail.qa.length);
+    if (supplement) {
+      const wrongAmount = detail.qa.flatMap((gate) => gate.artifacts).find((file) => file.path.endsWith("/wrong-amount.json"))!;
+      const q05 = page.locator("#receipt-Q05");
+      await q05.locator("summary").click();
+      const evidencePath = await q05.getByRole("link", { name: "wrong-amount.json", exact: true }).getAttribute("href");
+      expect(evidencePath).toBe(`${prefix}/data-v2/supplement/${wrongAmount.path}`);
+      const fixture = await request.get(evidencePath!);
+      expect(fixture.ok()).toBe(true);
+      expect(createHash("sha256").update(await fixture.body()).digest("hex")).toBe(wrongAmount.sha256);
+      const q13 = page.locator("#receipt-Q13");
+      await expect(q13.getByRole("link")).toHaveCount(0);
+      await expect(q13).toContainText("Full-pack Q13 artifact outside the curated supplement");
+    }
     await expect(page.locator("#qa [data-slot='badge']").last()).toHaveText(
       status === "review_pending" ? "Review pending" : new RegExp(status.replaceAll("_", " "), "i"),
     );
