@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { loadIndex, loadSample, verifyData } from "../../lib/data";
+import { loadResearchIndex } from "../../lib/research-data";
 
 const prefix = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 
@@ -32,7 +33,7 @@ test("navigates samples and shows recorded QA evidence and a verified download",
 
 test("mobile pages stay inside the viewport and every generated route resolves", async ({ page, request }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const route of ["/", "/samples/", "/qa/", "/pairs/", "/methodology/", "/downloads/"]) {
+  for (const route of ["/", "/samples/", "/qa/", "/pairs/", "/experiments/", "/methodology/", "/downloads/"]) {
     await page.goto(`${prefix}${route}`);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   }
@@ -59,6 +60,44 @@ test("mobile pages stay inside the viewport and every generated route resolves",
   const missing = await page.goto(`${prefix}/pairs/unknown/`);
   expect(missing?.status()).toBe(404);
   await expect(page.getByRole("heading", { name: "Page unavailable" })).toBeVisible();
+});
+
+test("renders the verified research index with frontend data parity", async ({ page }) => {
+  const index = loadResearchIndex();
+  test.skip(!index, "Build with the local M15 research index to check data parity.");
+  if (!index) return;
+  await page.goto(`${prefix}/`);
+  await page.getByRole("navigation").getByRole("link", { name: "Research results" }).click();
+  await expect(page.getByRole("heading", { name: "Research results" })).toBeVisible();
+  const versions = page.getByRole("table", { name: "Dataset versions" }).getByRole("row");
+  await expect(versions).toHaveCount(index.datasets.length + 1);
+  for (const [offset, version] of index.datasets.entries()) {
+    const row = versions.nth(offset + 1);
+    await expect(row.getByRole("rowheader")).toContainText(version.release_id);
+    await expect(row.getByTitle(version.manifest_sha256)).toBeVisible();
+    const counts = row.getByRole("cell");
+    await expect(counts.nth(0)).toHaveText(String(version.tasks));
+    await expect(counts.nth(1)).toHaveText(String(version.matched_triplets));
+    await expect(counts.nth(2)).toHaveText(String(version.families));
+    await expect(counts.nth(3)).toContainText(
+      `${version.qa.passed} / ${Object.values(version.qa).reduce((a, b) => a + b, 0)}`,
+    );
+    await expect(counts.nth(4)).toHaveText("Review pending");
+  }
+  const profiles = page.getByRole("table", { name: "Procedural difficulty profiles" }).getByRole("row");
+  await expect(profiles).toHaveCount(index.procedural_profiles.length + 1);
+  for (const [offset, profile] of index.procedural_profiles.entries()) {
+    const row = profiles.nth(offset + 1);
+    await expect(row.getByRole("rowheader")).toHaveText(String(profile.seed));
+    await expect(row.getByRole("cell")).toHaveText([
+      profile.tasks, profile.relevant, profile.distractors, profile.items, profile.depth, profile.event_slots,
+      `${profile.approval_steps_min}–${profile.approval_steps_max}`,
+    ].map(String));
+  }
+  if (index.model_results.status === "review_pending") {
+    await expect(page.getByText(/withheld pending review/)).toBeVisible();
+    await expect(page.getByRole("table", { name: /outcomes by/ })).toHaveCount(0);
+  }
 });
 
 test("compares actual matched variants and reaches the matching QA fixture", async ({ page }) => {
