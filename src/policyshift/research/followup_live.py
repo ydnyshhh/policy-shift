@@ -449,6 +449,17 @@ def _read_cancellation(conn: sqlite3.Connection) -> CancellationLink | None:
     return CancellationLink.model_validate_json(raw)
 
 
+def _read_settlement_continuation(conn: sqlite3.Connection) -> Segment | None:
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settlement_continuation'"
+    ).fetchone():
+        return None
+    raw = _one_row(conn, "SELECT body FROM settlement_continuation")
+    if raw is None:
+        raise PackError("Missing late-settlement continuation record.")
+    return Segment.model_validate_json(raw)
+
+
 def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) -> Report:
     launch_raw = _one_row(conn, "SELECT body FROM launch")
     if launch_raw is None:
@@ -492,6 +503,18 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         or rows[resumed.prior_requests - 1].assignment != resumed.first_assignment
     ):
         raise PackError("Interrupted prefix does not match the cancellation continuation record.")
+    recovered = _read_settlement_continuation(conn)
+    if recovered is not None and (
+        resumed is None
+        or not resumed.prior_requests < recovered.prior_requests <= len(rows)
+        or not resumed.prior_spend_usd <= recovered.prior_spend_usd < launch.cap_usd
+        or recovered.prefix_sha256 != _prefix_sha256(conn, recovered.prior_requests)
+        or recovered.first_assignment != plan.assignments[7].assignment.id
+        or rows[recovered.prior_requests - 1].assignment != recovered.first_assignment
+        or rows[recovered.prior_requests - 1].settlement is None
+    ):
+        raise PackError("Recovered prefix does not match the late-settlement continuation record.")
+    boundaries = tuple(item for item in (segment, resumed, recovered) if item is not None)
     last = -1
     for index, row in enumerate(rows, 1):
         position = positions.get(row.assignment, -1)
@@ -500,25 +523,17 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         if segment is not None:
             if (index <= segment.prior_requests) != (position < 2):
                 raise PackError("Linked segment overlaps the stopped prefix.")
-            if index == segment.prior_requests + 1 and (
+        for boundary in boundaries:
+            if index == boundary.prior_requests + 1 and (
                 row.assignment,
                 row.request_sha256,
                 row.request_bytes,
             ) != (
-                segment.first_assignment,
-                segment.first_request_sha256,
-                segment.first_request_bytes,
+                boundary.first_assignment,
+                boundary.first_request_sha256,
+                boundary.first_request_bytes,
             ):
                 raise PackError("Linked journal did not start at the approved request.")
-        if (
-            resumed is not None
-            and index == resumed.prior_requests + 1
-            and (row.assignment, row.request_sha256, row.request_bytes)
-            != (resumed.first_assignment, resumed.first_request_sha256, resumed.first_request_bytes)
-        ):
-            raise PackError(
-                "Continuation after cancellation did not start at the approved request."
-            )
         by_id[row.assignment].append(row)
         last = position
     results = []
@@ -537,9 +552,9 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         evidence: list[ReplyEvidence] = []
         invoices: list[Generation] = []
         for row in turns:
-            active = segment if segment is not None and row.seq > segment.prior_requests else None
-            if resumed is not None and row.seq > resumed.prior_requests:
-                active = resumed
+            active = next(
+                (item for item in reversed(boundaries) if row.seq > item.prior_requests), None
+            )
             if (
                 env.frame.terminal
                 or len(history) >= a.action_cap
@@ -583,10 +598,9 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
             validate_settlement(response.meter, invoice)
             invoices.append(invoice)
             billed += invoice.meter.cost_usd
-            if (
-                segment is not None
-                and row.seq == segment.prior_requests
-                and billed != segment.prior_spend_usd
+            if any(
+                row.seq == item.prior_requests and billed != item.prior_spend_usd
+                for item in boundaries
             ):
                 raise PackError("Linked prefix spend does not match the continuation record.")
             seen.add(invoice.meter.generation)
@@ -611,8 +625,7 @@ def _verify(conn: sqlite3.Connection, plan: Followup, tasks: dict[str, Task]) ->
         )
     usage = _usage(len(rows), totals)
     held = REQUEST_RESERVE_USD * (usage.reserved - usage.settled)
-    if resumed is not None:
-        segment = resumed
+    segment = boundaries[-1] if boundaries else None
     baseline = segment.preflight if segment is not None else launch.preflight
     prior = segment.prior_spend_usd if segment is not None else Decimal(0)
     delta = (

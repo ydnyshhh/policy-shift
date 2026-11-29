@@ -3,7 +3,8 @@
 import json
 import sqlite3
 from argparse import ArgumentParser
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from decimal import Decimal
 from os import getenv
 from pathlib import Path
@@ -35,7 +36,8 @@ from policyshift.research.followup_live import (
     preflight,
     verify,
 )
-from policyshift.research.followup_resume import RESUMED, _launch, recovered, verify_link
+from policyshift.research.followup_resume import RESUMED, _launch, recovered
+from policyshift.research.followup_resume import verify_link as verify_previous_link
 from policyshift.runner.environment import Environment, Task
 from policyshift.runner.plan import read_json
 from policyshift.smoke.collector import CollectionBlocked
@@ -309,6 +311,58 @@ def collect_linked(
     return result
 
 
+def verify_link(plan: Followup, tasks: dict[str, Task], p: Proposal, root: Path) -> Report:
+    destination = root / JOURNAL
+    _reject_alias(root)
+    _reject_alias(destination)
+    with closing(sqlite3.connect(destination.resolve().as_uri() + "?mode=ro", uri=True)) as linked:
+        record = _read_cancellation(linked)
+    if record is None:
+        raise PackError("The cancellation continuation record is missing.")
+    _bind(record, p)
+    report = verify(plan, tasks, root)
+    if _read(root / "summary.json") != _json_line(report.model_dump(mode="json")):
+        raise PackError("Cancellation continuation summary does not match replay.")
+    return report
+
+
+@contextmanager
+def recovery_inputs(
+    plan: Followup, tasks: dict[str, Task]
+) -> Iterator[tuple[Proposal, sqlite3.Connection]]:
+    path = RESUMED / JOURNAL
+    summary_path = RESUMED / "summary.json"
+    _reject_alias(RESUMED)
+    journal_sha, summary_sha = digest(_read(path)), digest(_read(summary_path))
+    with recovered(
+        plan,
+        tasks,
+        LIVE,
+        ROOT / "followup-read-only-reconciliation.json",
+        ROOT / "followup-billing-audit.json",
+        ROOT / "followup-request-35-attributed/proposal.json",
+    ) as (approval, previous):
+        report = verify_previous_link(plan, tasks, approval, previous, RESUMED)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as stopped:
+        stopped.execute("BEGIN")
+        p = _proposal(
+            plan,
+            tasks,
+            stopped,
+            report,
+            journal_sha,
+            summary_sha,
+            read_json(ROOT / "followup-request-130-generation.json"),
+            read_json(ROOT / "followup-request-130-activity-export-10.json"),
+            read_json(ROOT / "followup-request-130-intervening-audit.json"),
+        )
+        if digest(_read(path)) != journal_sha or digest(_read(summary_path)) != summary_sha:
+            raise PackError("The stopped journal or summary changed during recovery.")
+        yield p, stopped
+    if digest(_read(path)) != journal_sha or digest(_read(summary_path)) != summary_sha:
+        raise PackError("The stopped journal or summary changed.")
+
+
 def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("prepare", "preflight", "collect", "verify"))
@@ -326,35 +380,8 @@ def main() -> None:
         )
         plan = build(parent, tasks)
         verify_plan(plan, ROOT / "frozen-followup")
-        path = RESUMED / JOURNAL
-        summary_path = RESUMED / "summary.json"
-        _reject_alias(RESUMED)
-        journal_sha, summary_sha = digest(_read(path)), digest(_read(summary_path))
-        with recovered(
-            plan,
-            tasks,
-            LIVE,
-            ROOT / "followup-read-only-reconciliation.json",
-            ROOT / "followup-billing-audit.json",
-            ROOT / "followup-request-35-attributed/proposal.json",
-        ) as (approval, previous):
-            report = verify_link(plan, tasks, approval, previous, RESUMED)
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as stopped:
-            stopped.execute("BEGIN")
-            p = _proposal(
-                plan,
-                tasks,
-                stopped,
-                report,
-                journal_sha,
-                summary_sha,
-                read_json(ROOT / "followup-request-130-generation.json"),
-                read_json(ROOT / "followup-request-130-activity-export-10.json"),
-                read_json(ROOT / "followup-request-130-intervening-audit.json"),
-            )
+        with recovery_inputs(plan, tasks) as (p, stopped):
             raw = _json_line(p.model_dump(mode="json"))
-            if digest(_read(path)) != journal_sha or digest(_read(summary_path)) != summary_sha:
-                raise PackError("The stopped journal or summary changed during recovery.")
             if args.command == "prepare":
                 if any(
                     args.output.resolve().is_relative_to(root.resolve()) for root in (LIVE, RESUMED)
@@ -373,19 +400,7 @@ def main() -> None:
                 )
                 return
             if args.command == "verify":
-                destination = TARGET / JOURNAL
-                _reject_alias(TARGET)
-                _reject_alias(destination)
-                with closing(
-                    sqlite3.connect(destination.resolve().as_uri() + "?mode=ro", uri=True)
-                ) as linked:
-                    record = _read_cancellation(linked)
-                if record is None:
-                    raise PackError("The cancellation continuation record is missing.")
-                _bind(record, p)
-                report = verify(plan, tasks, TARGET)
-                if _read(TARGET / "summary.json") != _json_line(report.model_dump(mode="json")):
-                    raise PackError("Cancellation continuation summary does not match replay.")
+                report = verify_link(plan, tasks, p, TARGET)
             else:
                 client = FollowupClient(getenv("OPENROUTER_API_KEY", ""))
                 link = link_preflight(client, p, stopped)
@@ -393,8 +408,6 @@ def main() -> None:
                 if args.command == "preflight":
                     return
                 report = collect_linked(plan, tasks, stopped, p, link, TARGET, client)
-        if digest(_read(path)) != journal_sha or digest(_read(summary_path)) != summary_sha:
-            raise PackError("The stopped journal or summary changed.")
         print(f"Settled USD {report.usage.cost_usd}; held USD {report.held_usd}.")
         if report.ending.reason or not report.account_reconciled:
             raise SystemExit(2)
