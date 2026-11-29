@@ -128,7 +128,7 @@ def matched_billing(before: Billing, after: Billing, expected: Decimal) -> bool:
     )
 
 
-def verify_preflight(plan: Plan, evidence: Preflight) -> None:
+def verify_preflight(plan: Plan, evidence: Preflight, *, prior: Decimal = Decimal(0)) -> None:
     route = expected_route(plan)
     if (
         evidence.plan_sha256 != plan.sha256
@@ -145,8 +145,9 @@ def verify_preflight(plan: Plan, evidence: Preflight) -> None:
         or evidence.before != evidence.after
         or evidence.reserve_per_request_usd != historical_reserve(plan.route, plan.settings)
         or evidence.maximum_inference_usd != CAP
-        or evidence.after.key_remaining_usd < CAP
-        or evidence.after.credit_remaining < CAP
+        or not 0 <= prior < CAP
+        or evidence.after.key_remaining_usd < CAP - prior
+        or evidence.after.credit_remaining < CAP - prior
         or evidence.after.key_usage_usd + evidence.after.key_remaining_usd
         > evidence.after.key_limit_usd
     ):
@@ -287,7 +288,7 @@ class LiveClient(Client):
         return tuple(events)
 
 
-def preflight(plan: Plan, client: LiveClient) -> Preflight:
+def preflight(plan: Plan, client: LiveClient, *, prior: Decimal = Decimal(0)) -> Preflight:
     scope(plan)
     if digest(_read(PACKET)) != PACKET_SHA:
         raise PackError("M17.1 approval packet differs from the authorised bytes.")
@@ -314,5 +315,5 @@ def preflight(plan: Plan, client: LiveClient) -> Preflight:
         after=after,
         reserve_per_request_usd=plan.historical_request_reserve_usd,
     )
-    verify_preflight(plan, result)
+    verify_preflight(plan, result, prior=prior)
     return result

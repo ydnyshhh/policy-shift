@@ -2,6 +2,7 @@
 
 import sqlite3
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -110,9 +111,10 @@ def request_record(
     )
 
 
-def _fits(plan: Plan, before: Billing, billed: Decimal) -> bool:
-    return billed + plan.historical_request_reserve_usd <= min(
-        CAP, before.credit_remaining, before.key_remaining_usd
+def _fits(plan: Plan, before: Billing, billed: Decimal, prior: Decimal = Decimal(0)) -> bool:
+    exposure = billed + plan.historical_request_reserve_usd
+    return exposure <= CAP and exposure - prior <= min(
+        before.credit_remaining, before.key_remaining_usd
     )
 
 
@@ -136,6 +138,22 @@ def _settlement(plan: Plan, reply: Completion, receipt: Generation, seen: set[st
 
 Clock = Callable[[], float]
 Pause = Callable[[float], None]
+
+
+@dataclass
+class ReplayState:
+    drivers: dict[str, Driver] = field(default_factory=dict)
+    grouped: dict[str, list[Entry]] = field(default_factory=dict)
+    seen: set[str] = field(default_factory=set)
+    physical: int = 0
+    position: int = 0
+    dispatches: int = 0
+    logical: int = 0
+    settled: Decimal = Decimal(0)
+    held: Decimal = Decimal(0)
+    reconciled: Decimal = Decimal(0)
+    closed: bool = False
+    last: Turn | None = None
 
 
 def _turn(
@@ -244,57 +262,81 @@ def collect(
     )
     with _db(root, fresh=True) as db:
         _meta(db, run, "launch")
-        physical = 0
-        billed = Decimal(0)
-        seen: set[str] = set()
-        epoch = clock()
-        previous_start = None
-        for row in plan.ordered[:24]:
-            current = Driver.start(cases[row.task_id], run.run_id, row.assignment_id)
-            while not current.frame.terminal:
-                if physical >= MAX_REQUESTS or not _fits(plan, before, billed):
-                    _meta(db, Ending(reason="budget_guard", assignment_id=row.assignment_id), "end")
-                    return
-                try:
-                    body = current.request(plan)
-                except InputLimit:
-                    _meta(db, Ending(reason="input_limit", assignment_id=row.assignment_id), "end")
-                    return
-                physical += 1
-                item, previous_start = _turn(
-                    db,
-                    plan,
-                    client,
-                    run,
-                    current,
-                    request_record(plan, run, row, current, physical, body),
-                    body,
-                    billed,
-                    seen,
-                    clock,
-                    pause,
-                    epoch,
-                    previous_start,
-                )
-                if item.settlement:
-                    billed += item.settlement.generation.meter.cost_usd
-                if item.failure:
+        end = _drive(db, plan, cases, client, run, ReplayState(), clock, pause, progress)
+        _meta(db, end, "end")
+
+
+def _worker(state: ReplayState, cases: dict[str, Case], run: Launch, row: Assignment) -> Driver:
+    current = state.drivers.get(row.assignment_id)
+    if current is None:
+        current = state.drivers[row.assignment_id] = Driver.start(
+            cases[row.task_id], run.run_id, row.assignment_id
+        )
+    return current
+
+
+def _drive(
+    db: sqlite3.Connection,
+    plan: Plan,
+    cases: dict[str, Case],
+    client: Transport,
+    run: Launch,
+    state: ReplayState,
+    clock: Clock,
+    pause: Pause,
+    progress: Callable[[str], None] | None,
+    *,
+    first_request_sha256: str | None = None,
+) -> Ending:
+    physical, prior = state.physical, state.settled
+    billed = prior
+    epoch = clock()
+    previous_start = None
+    for row in plan.ordered[state.position : 24]:
+        current = _worker(state, cases, run, row)
+        while not current.frame.terminal:
+            if physical >= MAX_REQUESTS or not _fits(plan, run.preflight.after, billed, prior):
+                return Ending(reason="budget_guard", assignment_id=row.assignment_id)
+            try:
+                body = current.request(plan)
+            except InputLimit:
+                return Ending(reason="input_limit", assignment_id=row.assignment_id)
+            physical += 1
+            item = request_record(plan, run, row, current, physical, body)
+            if physical == state.physical + 1 and first_request_sha256 is not None:
+                if item.request_sha256 != first_request_sha256:
+                    raise PackError("The first linked request differs from its approved bytes.")
+            item, previous_start = _turn(
+                db,
+                plan,
+                client,
+                run,
+                current,
+                item,
+                body,
+                billed - prior,
+                state.seen,
+                clock,
+                pause,
+                epoch,
+                previous_start,
+            )
+            if item.settlement:
+                billed += item.settlement.generation.meter.cost_usd
+            if item.failure:
+                active = row.assignment_id
+                if current.frame.terminal:
                     active = (
-                        row.assignment_id
-                        if not current.frame.terminal
-                        else (
-                            plan.ordered[row.order_index].assignment_id
-                            if row.order_index < 24
-                            else None
-                        )
+                        plan.ordered[row.order_index].assignment_id
+                        if row.order_index < 24
+                        else None
                     )
-                    _meta(db, Ending(reason=item.failure, assignment_id=active), "end")
-                    return
-            if progress is not None:
-                progress(
-                    f"{row.order_index}/24 terminal · {physical} dispatches · USD {billed} settled"
-                )
-        _meta(db, Ending(reason="complete", assignment_id=None), "end")
+                return Ending(reason=item.failure, assignment_id=active)
+        if progress is not None:
+            progress(
+                f"{row.order_index}/24 terminal · {physical} dispatches · USD {billed} settled"
+            )
+    return Ending(reason="complete", assignment_id=None)
 
 
 def _replay_turn(
@@ -364,18 +406,25 @@ def _replay_turn(
         raise PackError("An unverified settlement cannot advance the simulator.")
 
 
-def verify_run(plan: Plan, cases: dict[str, Case], root: Path) -> Report:
-    scope(plan)
+def _read_segment(root: Path) -> tuple[str, dict[str, bytes], list[tuple[int, bytes]]]:
     raw_sha = digest(_read(root / JOURNAL))
     with _db(root, readonly=True) as db:
-        meta = dict(db.execute("SELECT kind,body FROM metadata"))
-        if not {"launch"} <= meta.keys() <= {"launch", "end"}:
-            raise PackError("Invalid initial Phase A journal metadata.")
-        run = Launch.model_validate_json(meta["launch"])
-        ending = Ending.model_validate_json(meta["end"]) if "end" in meta else None
+        meta: dict[str, bytes] = dict(db.execute("SELECT kind,body FROM metadata"))
         rows = db.execute("SELECT physical,body FROM turn ORDER BY physical").fetchall()
     if digest(_read(root / JOURNAL)) != raw_sha:
         raise PackError("Journal bytes changed during read-only verification.")
+    return raw_sha, meta, rows
+
+
+def _initial_replay(
+    plan: Plan, cases: dict[str, Case], root: Path
+) -> tuple[Report, Launch, ReplayState]:
+    scope(plan)
+    raw_sha, meta, rows = _read_segment(root)
+    if not {"launch"} <= meta.keys() <= {"launch", "end"}:
+        raise PackError("Invalid initial Phase A journal metadata.")
+    run = Launch.model_validate_json(meta["launch"])
+    ending = Ending.model_validate_json(meta["end"]) if "end" in meta else None
     if (
         encode(run) != meta["launch"]
         or (ending is not None and encode(ending) != meta["end"])
@@ -386,69 +435,103 @@ def verify_run(plan: Plan, cases: dict[str, Case], root: Path) -> Report:
     ):
         raise PackError("Initial Phase A journal failed the binding check.")
     verify_preflight(plan, run.preflight)
+    state = ReplayState()
+    _scan(plan, cases, run, rows, state)
+    return _report(plan, run, raw_sha, state, ending), run, state
+
+
+def _scan(
+    plan: Plan,
+    cases: dict[str, Case],
+    run: Launch,
+    rows: list[tuple[int, bytes]],
+    state: ReplayState,
+    *,
+    first_request_sha256: str | None = None,
+) -> None:
     before = run.preflight.after
-    drivers: dict[str, Driver] = {}
-    grouped: dict[str, list[Entry]] = {}
-    seen: set[str] = set()
-    settled = held = reconciled = Decimal(0)
-    position = dispatches = logical = 0
+    prior = state.settled
+    first = state.physical + 1
     previous_start = None
-    closed = False
-    last: Turn | None = None
-    for seq, (physical, raw) in enumerate(rows, 1):
-        if closed or position >= 24 or physical != seq or not _fits(plan, before, settled):
+    for seq, (physical, raw) in enumerate(rows, first):
+        if (
+            state.closed
+            or state.position >= 24
+            or physical != seq
+            or seq > MAX_REQUESTS
+            or not _fits(plan, before, state.settled, prior)
+        ):
             raise PackError("Dispatch followed a stop, unverified request or insufficient budget.")
         item = Turn.model_validate_json(raw)
         if encode(item) != raw:
             raise PackError("A request record is not canonical.")
-        row = plan.ordered[position]
-        current = drivers.get(row.assignment_id)
-        if current is None:
-            current = drivers[row.assignment_id] = Driver.start(
-                cases[row.task_id], run.run_id, row.assignment_id
-            )
+        row = plan.ordered[state.position]
+        current = _worker(state, cases, run, row)
         expected = request_record(plan, run, row, current, seq, current.request(plan))
-        _replay_turn(plan, current, expected, item, previous_start, seen)
-        grouped.setdefault(row.assignment_id, []).append(item)
-        dispatches += item.dispatched
+        if (
+            seq == first
+            and first_request_sha256 is not None
+            and expected.request_sha256 != first_request_sha256
+        ):
+            raise PackError("Linked journal starts from different request bytes.")
+        _replay_turn(plan, current, expected, item, previous_start, state.seen)
+        state.grouped.setdefault(row.assignment_id, []).append(item)
+        state.dispatches += item.dispatched
         previous_start = item.dispatch_start_ms
         if item.settlement:
             meter = item.settlement.generation.meter
-            seen.add(meter.generation)
-            settled += meter.cost_usd
-            logical += 1
-            if item.billing_samples and matched_billing(before, item.billing_samples[-1], settled):
-                reconciled = settled
+            state.seen.add(meter.generation)
+            state.settled += meter.cost_usd
+            state.logical += 1
+            if item.billing_samples and matched_billing(
+                before, item.billing_samples[-1], state.settled - prior
+            ):
+                state.reconciled = state.settled
             else:
-                closed = True
+                state.closed = True
         else:
-            held = item.reserve_usd
-            closed = True
-        closed |= item.failure is not None
+            state.held = item.reserve_usd
+            state.closed = True
+        state.closed |= item.failure is not None
         if current.frame.terminal:
-            position += 1
-        last = item
-    active = plan.ordered[position].assignment_id if position < 24 else None
+            state.position += 1
+        state.last = item
+        state.physical = physical
+
+
+def _report(
+    plan: Plan,
+    run: Launch,
+    raw_sha: str,
+    state: ReplayState,
+    ending: Ending | None,
+    *,
+    prior: Decimal = Decimal(0),
+) -> Report:
+    active = plan.ordered[state.position].assignment_id if state.position < 24 else None
     stop = ending or Ending(reason="interrupted", assignment_id=active)
     if stop.assignment_id != active or (
         ending is not None
         and not (
-            (stop.reason == "complete" and active is None and not closed)
+            (stop.reason == "complete" and active is None and not state.closed)
             or (
                 stop.reason == "budget_guard"
                 and active is not None
-                and not closed
-                and not _fits(plan, before, settled)
+                and not state.closed
+                and (
+                    state.physical >= MAX_REQUESTS
+                    or not _fits(plan, run.preflight.after, state.settled, prior)
+                )
             )
-            or (stop.reason == "input_limit" and active is not None and not closed)
-            or (last is not None and last.failure == stop.reason and closed)
+            or (stop.reason == "input_limit" and active is not None and not state.closed)
+            or (state.last is not None and state.last.failure == stop.reason and state.closed)
         )
     ):
         raise PackError("Initial Phase A disposition disagrees with its replayed evidence.")
     trace = _summarize(
         plan,
-        drivers,
-        grouped,
+        state.drivers,
+        state.grouped,
         End(
             reason="budget_guard" if stop.reason == "budget_guard" else "interrupted",
             assignment_id=active,
@@ -460,12 +543,16 @@ def verify_run(plan: Plan, cases: dict[str, Case], root: Path) -> Report:
         journal_sha256=raw_sha,
         preflight_sha256=run.preflight_sha256,
         ending=stop,
-        physical_reservations=len(rows),
-        dispatch_markers=dispatches,
-        logical_actions=logical,
-        settled_usd=settled,
-        held_usd=held,
-        last_account_reconciled_usd=reconciled,
-        account_reconciled=not held and not closed,
+        physical_reservations=state.physical,
+        dispatch_markers=state.dispatches,
+        logical_actions=state.logical,
+        settled_usd=state.settled,
+        held_usd=state.held,
+        last_account_reconciled_usd=state.reconciled,
+        account_reconciled=not state.held and not state.closed,
         trace=trace,
     )
+
+
+def verify_run(plan: Plan, cases: dict[str, Case], root: Path) -> Report:
+    return _initial_replay(plan, cases, root)[0]

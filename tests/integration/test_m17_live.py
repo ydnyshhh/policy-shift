@@ -2,6 +2,8 @@
 
 import json
 import sqlite3
+import sys
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
@@ -10,7 +12,17 @@ import pytest
 
 from policyshift.dataset import PackError
 from policyshift.m17.plan import build_plan, encode
-from policyshift.m17_live.collection import collect, verify_run
+from policyshift.m17_live.collection import Turn, _fits, collect, verify_run
+from policyshift.m17_live.continuation import (
+    BillingSample,
+    Proof,
+    _checked,
+    collect_linked,
+    fresh_checks,
+    main,
+    recover,
+    verify_link,
+)
 from policyshift.m17_live.preflight import LiveClient, preflight
 from policyshift.procedural.pack import build, load_config
 from policyshift.procedural.qa import Summary
@@ -135,7 +147,10 @@ class SyntheticHTTP(LiveClient):
         if path.startswith("/generation?id="):
             identity = path.split("=", 1)[1]
             control = identity in self.control_ids
-            if self.fault == "pending" and not control:
+            if (
+                self.fault == "pending"
+                or (self.fault == "pending9" and identity == "gen-m17-test-9")
+            ) and not control:
                 raise ProviderHTTPFailure(404, {"status": 404, "retry_after_seconds": 120})
             if self.fault == "delay" and not control and identity not in self.delayed:
                 self.delayed.add(identity)
@@ -169,7 +184,9 @@ class SyntheticHTTP(LiveClient):
         return {
             "model": route.model,
             "provider": "Wafer",
-            "id": f"gen-m17-test-{self.requests}",
+            "id": "gen-m17-test-9"
+            if self.fault == "duplicate9"
+            else f"gen-m17-test-{self.requests}",
             "choices": [
                 {"finish_reason": "stop", "message": {"content": synthetic_reply(payload)}}
             ],
@@ -268,3 +285,170 @@ def test_settlement_failures_stop_without_retry(inputs, runner, tmp_path, fault,
     assert report.logical_actions == steps and bool(report.held_usd) is held
     assert not report.account_reconciled and report.trace[0].score is None
     assert all(row.status == "not_run" for row in report.trace[1:])
+
+
+@pytest.fixture
+def stopped_nine(inputs, runner, tmp_path):
+    plan, cases = inputs
+    client = runner("pending9")
+    before = preflight(plan, client)
+    parent = tmp_path / "parent"
+    collect(plan, cases, parent, client, before, clock=lambda: client.now, pause=client.wait)
+    end = verify_run(plan, cases, parent)
+    assert end.dispatch_markers == 9 and end.logical_actions == 8 and end.held_usd > 0
+    parent_summary = encode(end)
+    (parent / "summary.json").write_bytes(parent_summary)
+    client.fault = ""
+    receipt = client.lookups("gen-m17-test-9")[-1].receipt
+    assert receipt is not None
+    first = datetime(2026, 11, 29, tzinfo=UTC)
+    proof = Proof(
+        journal_sha256=end.journal_sha256,
+        summary_sha256=digest(parent_summary),
+        receipt_audit_sha256="1" * 64,
+        counter_audit_sha256="2" * 64,
+        receipt=receipt,
+        counters=(
+            BillingSample(at_utc=first, billing=client.billing()),
+            BillingSample(at_utc=first + timedelta(seconds=4), billing=client.billing()),
+        ),
+    )
+    return client, parent, proof
+
+
+def test_linked_launcher_replays_all_nine_and_dispatches_only_suffix(
+    inputs, stopped_nine, tmp_path
+):
+    plan, cases = inputs
+    client, parent, proof = stopped_nine
+    recovery = recover(plan, cases, parent, proof)
+    proposal = recovery.proposal
+    assert proposal.settled_actions == 9
+    assert proposal.next_physical == proposal.next_logical == 10
+    assert proposal.prior_spend_usd == Decimal("0.000900")
+    assert proposal.maximum_additional_spend_usd == Decimal("4.999100")
+    before = (parent / "journal.sqlite3").read_bytes(), (parent / "summary.json").read_bytes()
+    run, link = fresh_checks(plan, recovery, client)
+    assert client.requests == 9 and run.preflight.after.key_remaining_usd < 5
+    segment = tmp_path / "segment"
+    collect_linked(
+        plan,
+        cases,
+        recovery,
+        run,
+        link,
+        segment,
+        client,
+        clock=lambda: client.now,
+        pause=client.wait,
+    )
+    report = verify_link(plan, cases, recovery, segment)
+    assert report.source == "synthetic_qa_fixture"
+    assert report.dispatch_markers == report.logical_actions == client.requests == 567
+    assert report.ending.reason == "complete" and report.account_reconciled
+    assert report.settled_usd == Decimal("0.056700") and report.held_usd == 0
+    assert all(row.score.reward == 1 for row in report.trace)
+    assert report.trace[0].entries[8].step_sha256 == proposal.late_step_sha256
+    identities = [
+        turn.settlement.generation.meter.generation for row in report.trace for turn in row.entries
+    ]
+    assert len(set(identities)) == len(identities) == 567
+    with sqlite3.connect(segment / "journal.sqlite3") as db:
+        number, raw = db.execute(
+            "SELECT physical,body FROM turn ORDER BY physical LIMIT 1"
+        ).fetchone()
+        assert (
+            number == 10
+            and Turn.model_validate_json(raw).request_sha256 == proposal.next_request_sha256
+        )
+        assert db.execute("SELECT count(*) FROM turn").fetchone() == (558,)
+    assert before == (
+        (parent / "journal.sqlite3").read_bytes(),
+        (parent / "summary.json").read_bytes(),
+    )
+    assert report == verify_link(plan, cases, recovery, segment)
+
+
+def test_repeated_late_generation_is_held_without_reapplication(inputs, stopped_nine, tmp_path):
+    plan, cases = inputs
+    client, parent, proof = stopped_nine
+    recovery = recover(plan, cases, parent, proof)
+    run, link = fresh_checks(plan, recovery, client)
+    client.fault = "duplicate9"
+    segment = tmp_path / "duplicate"
+    collect_linked(
+        plan,
+        cases,
+        recovery,
+        run,
+        link,
+        segment,
+        client,
+        clock=lambda: client.now,
+        pause=client.wait,
+    )
+    report = verify_link(plan, cases, recovery, segment)
+    assert report.ending.reason == "duplicate_generation_identity"
+    assert client.requests == report.dispatch_markers == 10 and report.logical_actions == 9
+    assert report.settled_usd == recovery.proposal.prior_spend_usd
+    assert report.held_usd == plan.historical_request_reserve_usd
+    assert all(row.score is None for row in report.trace)
+
+
+def test_link_rejects_changed_receipt_and_billing_before_dispatch(inputs, stopped_nine, tmp_path):
+    plan, cases = inputs
+    client, parent, proof = stopped_nine
+    meter = proof.receipt.meter.model_copy(update={"prompt": 42})
+    bad_receipt = proof.receipt.model_copy(update={"meter": meter})
+    with pytest.raises(CollectionBlocked, match="settlement_disagree"):
+        recover(plan, cases, parent, proof.model_copy(update={"receipt": bad_receipt}))
+    recovery = recover(plan, cases, parent, proof)
+    evidence = preflight(plan, client, prior=recovery.proposal.prior_spend_usd)
+    with pytest.raises(CollectionBlocked, match="billing does not match"):
+        _checked(plan, recovery, evidence, bad_receipt, client.billing())
+    run, link = fresh_checks(plan, recovery, client)
+    client.usage += 1
+    with pytest.raises(CollectionBlocked, match="between linked preflight"):
+        collect_linked(plan, cases, recovery, run, link, tmp_path / "stale", client)
+    with pytest.raises(PackError, match="outside"):
+        collect_linked(plan, cases, recovery, run, link, parent / "nested", client)
+    assert client.requests == 9 and not (tmp_path / "stale").exists()
+
+
+def test_link_rejects_tampered_proposal_or_parent(inputs, stopped_nine, tmp_path):
+    plan, cases = inputs
+    client, parent, proof = stopped_nine
+    recovery = recover(plan, cases, parent, proof)
+    run, link = fresh_checks(plan, recovery, client)
+    corrupt = link.model_copy(update={"first_request_sha256": "0" * 64})
+    with pytest.raises(PackError, match="does not bind"):
+        collect_linked(plan, cases, recovery, run, corrupt, tmp_path / "bad", client)
+    with sqlite3.connect(parent / "journal.sqlite3") as db:
+        db.execute("ALTER TABLE turn ADD COLUMN unexpected TEXT")
+    with pytest.raises(PackError, match="exact stopped prefix"):
+        recover(plan, cases, parent, proof)
+    assert client.requests == 9 and not (tmp_path / "bad").exists()
+
+
+def test_linked_budget_reserves_against_both_bounds(inputs, stopped_nine):
+    plan, _ = inputs
+    client, _, _ = stopped_nine
+    baseline = client.billing()
+    reserve = plan.historical_request_reserve_usd
+    prior = Decimal("0.038175540")
+    assert _fits(plan, baseline, Decimal(5) - reserve, prior)
+    assert not _fits(plan, baseline, Decimal(5) - reserve + Decimal("0.000001"), prior)
+    limited = baseline.model_copy(update={"key_remaining_usd": reserve})
+    assert _fits(plan, limited, prior, prior)
+    assert not _fits(plan, limited, prior + Decimal("0.000001"), prior)
+
+
+def test_pending_production_approval_gates_before_provider_setup(monkeypatch, capsys):
+    module = import_module("policyshift.m17_live.continuation")
+    monkeypatch.setattr(module.approval, "APPROVED_PROPOSAL_SHA256", None)
+    monkeypatch.setattr(module, "LiveClient", lambda _: pytest.fail("provider was initialised"))
+    for mode in ("preflight", "resume"):
+        monkeypatch.setattr(sys, "argv", ["continuation", mode])
+        with pytest.raises(SystemExit) as stopped:
+            main()
+        assert stopped.value.code == 1 and "approval is pending" in capsys.readouterr().err
