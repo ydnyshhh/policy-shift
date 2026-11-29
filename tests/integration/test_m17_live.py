@@ -13,8 +13,15 @@ import pytest
 from policyshift.dataset import PackError
 from policyshift.m17.journal import Receipt
 from policyshift.m17.plan import build_plan, encode
-from policyshift.m17_live import request51, request56, request56_attributed, request169
-from policyshift.m17_live.collection import Turn, _fits, _initial_replay, collect, verify_run
+from policyshift.m17_live import request51, request56, request56_attributed, request169, request199
+from policyshift.m17_live.collection import (
+    Launch,
+    Turn,
+    _fits,
+    _initial_replay,
+    collect,
+    verify_run,
+)
 from policyshift.m17_live.continuation import (
     BillingSample,
     Proof,
@@ -965,4 +972,167 @@ def test_request_169_requires_owner_pin_before_loading_provider(monkeypatch, cap
     monkeypatch.setattr(sys, "argv", ["request169", "resume", "--approved-sha256", "a" * 64])
     with pytest.raises(SystemExit) as stopped:
         request169.main()
+    assert stopped.value.code == 1 and "approval" in capsys.readouterr().err
+
+
+def test_request_199_preserves_the_applied_prefix_and_checks_the_first_new_request(
+    inputs, runner, tmp_path, monkeypatch
+):
+    plan, cases = inputs
+    client = runner("")
+    original_billing = client.billing
+    outside_at_stop = Decimal("0.004761")
+    outside_total = Decimal("0.0307194")
+    posted = False
+
+    def billing():
+        base = original_billing()
+        account_cost = (
+            (outside_total if posted else outside_at_stop) if client.requests >= 198 else 0
+        )
+        key_cost = outside_total if posted else 0
+        return base.model_copy(
+            update={
+                "key_limit_usd": base.key_limit_usd + 5,
+                "key_remaining_usd": base.key_remaining_usd + 5 - key_cost,
+                "key_usage_usd": base.key_usage_usd + key_cost,
+                "account_usage_usd": base.account_usage_usd + account_cost,
+            }
+        )
+
+    monkeypatch.setattr(client, "billing", billing)
+    parent = tmp_path / "synthetic-parent-198"
+    collect(
+        plan,
+        cases,
+        parent,
+        client,
+        preflight(plan, client),
+        clock=lambda: client.now,
+        pause=client.wait,
+    )
+    posted = True
+    observed = client.billing()
+    parent_bytes = (parent / "journal.sqlite3").read_bytes()
+    report, launch, state = _initial_replay(plan, cases, parent)
+    assert report.logical_actions == report.dispatch_markers == client.requests == 198
+    assert report.ending.reason == request199.STOP_REASON
+    recovery = request199._recover(plan, cases, launch, state, observed, outside_total)
+    proposal = recovery.proposal
+    assert proposal.next_physical == 199 and proposal.preserved_actions == 198
+    assert proposal.settled_usd == Decimal("0.0198") and proposal.held_usd == 0
+    assert proposal.remaining_cap_usd == Decimal("4.9802")
+    target = tmp_path / "synthetic-suffix-199"
+    monkeypatch.setattr(request199, "TARGET", target)
+    client.fault = "receipt"
+    with pytest.raises(CollectionBlocked, match="Fresh route, receipt, billing"):
+        request199._collect(plan, cases, recovery, client)
+    assert client.requests == 198 and not target.exists()
+    client.fault = "pending200"
+    request199._collect(plan, cases, recovery, client, clock=lambda: client.now, pause=client.wait)
+    _, launch, state = _initial_replay(plan, cases, parent)
+    fresh = request199._recover(plan, cases, launch, state, observed, outside_total)
+    linked = request199.verify_segment(plan, cases, fresh)
+    assert linked.source == "synthetic_qa_fixture" and linked.review_status == "review_pending"
+    assert linked.ending.reason == "generation_settlement_unavailable"
+    assert linked.logical_actions == 199 and linked.dispatch_markers == client.requests == 200
+    assert linked.settled_usd == linked.last_account_reconciled_usd == Decimal("0.0199")
+    assert linked.held_usd == proposal.reserve_usd
+    assert [e for t in linked.trace for e in t.entries if e.physical <= 198] == [
+        e for t in report.trace for e in t.entries
+    ]
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        rows = db.execute("SELECT physical, body FROM turn ORDER BY physical").fetchall()
+    assert [p for p, _ in rows] == [199, 200]
+    assert Turn.model_validate_json(rows[0][1]).request_sha256 == proposal.request_sha256
+    assert (parent / "journal.sqlite3").read_bytes() == parent_bytes
+
+
+@pytest.mark.parametrize("fault", ["none", "old_id", "wrong_provider", "late", "account_drift"])
+def test_request_199_reconciles_all_itemized_charges_with_both_counters(inputs, runner, fault):
+    plan, _ = inputs
+    client = runner("")
+    evidence = preflight(plan, client)
+    launch = Launch(
+        source="synthetic_qa_fixture",
+        preflight=evidence,
+        preflight_sha256=digest(encode(evidence)),
+        run_id="1" * 64,
+    )
+    start = evidence.checked_at
+    study = client.controls[0]
+    rows = tuple(
+        Row(
+            generation_id=f"gen-outside-fixture-{i}",
+            created_at=start + timedelta(seconds=20 if i == 1 and fault == "late" else i + 1),
+            model="fixture",
+            provider="Other" if i == 1 and fault == "wrong_provider" else "Moonshot AI",
+            key_label="project-key",
+            prompt_tokens=1,
+            completion_tokens=1,
+            cost_usd=cost,
+            is_byok=False,
+        )
+        for i, cost in enumerate((Decimal("0.004761"), Decimal("0.0259584")))
+    )
+    total = study.meter.cost_usd + sum(r.cost_usd for r in rows)
+    before = evidence.after
+    closing = before.model_copy(
+        update={
+            "key_usage_usd": before.key_usage_usd + total,
+            "key_remaining_usd": before.key_remaining_usd - total,
+            "account_usage_usd": before.account_usage_usd
+            + (total + Decimal("1e-9") if fault == "account_drift" else total),
+        }
+    )
+    csv = (
+        "Generation ID,API Key,Value,% of Total\n"
+        f"{study.meter.generation},project-key,{study.meter.cost_usd},0\n"
+        + "".join(f"{r.generation_id},project-key,{r.cost_usd},0\n" for r in rows)
+    ).encode()
+    samples = [
+        request56_attributed.Sample(checked_at=start + timedelta(seconds=i), billing=closing)
+        for i in (5, 10, 15, 20, 25, 30)
+    ]
+    probe = request199.CounterProbe(
+        schema_version="m17-request199-counter-1",
+        paid_calls=0,
+        review_status="review_pending",
+        samples=(samples[2], samples[3]),
+    )
+    attribution = request199.Attribution(
+        schema_version="m17-request199-billing-attribution-1",
+        paid_calls=0,
+        review_status="review_pending",
+        prior_audit_sha256="0" * 64,
+        counter_probe_sha256="1" * 64,
+        activity_sha256=digest(csv),
+        outside_receipts=rows,
+        request_198_receipt=study,
+        samples=(samples[4], samples[5]),
+    )
+    known = {rows[0].generation_id} if fault == "old_id" else set()
+    args = (
+        launch,
+        {study.meter.generation: study},
+        known,
+        (samples[0], samples[1]),
+        probe,
+        attribution,
+        csv,
+    )
+    if fault == "none":
+        assert request199.reconcile(*args) == closing
+    else:
+        with pytest.raises(PackError):
+            request199.reconcile(*args)
+
+
+def test_request_199_requires_approval_before_provider_setup(monkeypatch, capsys):
+    monkeypatch.setattr(request199.approval, "APPROVED_REQUEST199_SHA256", None)
+    monkeypatch.setattr(request199, "LiveClient", lambda _: pytest.fail("provider was initialised"))
+    monkeypatch.setattr(request199, "load_inputs", lambda *args: pytest.fail("inputs were loaded"))
+    monkeypatch.setattr(sys, "argv", ["request199", "resume", "--approved-sha256", "a" * 64])
+    with pytest.raises(SystemExit) as stopped:
+        request199.main()
     assert stopped.value.code == 1 and "approval" in capsys.readouterr().err
