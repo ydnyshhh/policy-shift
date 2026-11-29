@@ -13,7 +13,7 @@ import pytest
 from policyshift.dataset import PackError
 from policyshift.m17.journal import Receipt
 from policyshift.m17.plan import build_plan, encode
-from policyshift.m17_live import request51, request56
+from policyshift.m17_live import request51, request56, request56_attributed
 from policyshift.m17_live.collection import Turn, _fits, _initial_replay, collect, verify_run
 from policyshift.m17_live.continuation import (
     BillingSample,
@@ -26,6 +26,7 @@ from policyshift.m17_live.continuation import (
     verify_link,
 )
 from policyshift.m17_live.preflight import Billing, LiveClient, preflight
+from policyshift.m17_live.request11_resume import Row
 from policyshift.procedural.pack import build, load_config
 from policyshift.procedural.qa import Summary
 from policyshift.procedural.spec import digest
@@ -736,3 +737,57 @@ def test_request_56_requires_owner_pin_before_provider_setup(monkeypatch, capsys
     with pytest.raises(SystemExit) as stopped:
         request56.main()
     assert stopped.value.code == 1 and "approval" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fault", ["none", "key_only", "duplicate", "unknown_provider", "old_id"])
+def test_request_56_attribution_requires_exact_and_disjoint_billing(
+    inputs, stopped_fifty_five, fault
+):
+    _, recovered = _request56_recovery(inputs, stopped_fifty_five)
+    proposal = recovered.proposal
+    prior = request56.normalized_billing(proposal.observed_billing)
+    amount = Decimal("0.123456789")
+    created = request56_attributed.WINDOW_START + timedelta(minutes=1)
+    row = Row(
+        generation_id="gen-fixture-external",
+        created_at=created,
+        model="fixture",
+        provider="Moonshot AI" if fault != "unknown_provider" else "unknown",
+        key_label="project-key",
+        prompt_tokens=1000,
+        completion_tokens=10,
+        cost_usd=amount,
+        is_byok=False,
+    )
+    csv = (
+        b"Generation ID,API Key,Value,% of Total\n"
+        b"gen-fixture-external,project-key,0.123456789,100\n"
+    )
+    after = prior.model_copy(
+        update={
+            "key_usage_usd": prior.key_usage_usd + amount,
+            "account_usage_usd": prior.account_usage_usd + (0 if fault == "key_only" else amount),
+            "key_remaining_usd": prior.key_remaining_usd - amount,
+        }
+    )
+    evidence = request56_attributed.Evidence(
+        schema_version="m17-request56-attribution-evidence-1",
+        review_status="review_pending",
+        paid_calls=0,
+        original_proposal_sha256="0" * 64,
+        precheck_sha256="1" * 64,
+        csv_sha256=digest(csv),
+        export_cutoff_utc=created,
+        outside_usd=amount,
+        receipts=(row, row) if fault == "duplicate" else (row,),
+        closing_samples=(
+            request56_attributed.Sample(checked_at=created, billing=after),
+            request56_attributed.Sample(checked_at=created + timedelta(seconds=5), billing=after),
+        ),
+    )
+    historical = {row.generation_id} if fault == "old_id" else set()
+    if fault == "none":
+        assert request56_attributed.reconcile(proposal, evidence, csv, {}, historical) == (after, 1)
+    else:
+        with pytest.raises(PackError):
+            request56_attributed.reconcile(proposal, evidence, csv, {}, historical)
