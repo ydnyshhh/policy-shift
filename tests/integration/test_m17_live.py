@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 
 from policyshift.dataset import PackError
-from policyshift.m17.journal import Receipt
+from policyshift.m17.journal import Driver, Receipt
+from policyshift.m17.phase_b.scope import select
 from policyshift.m17.plan import build_plan, encode
 from policyshift.m17_live import (
     dedicated,
@@ -42,6 +43,7 @@ from policyshift.m17_live.continuation import (
     recover,
     verify_link,
 )
+from policyshift.m17_live.phase_b import runner as phase_b
 from policyshift.m17_live.preflight import Billing, LiveClient, preflight
 from policyshift.m17_live.request11_resume import Row
 from policyshift.procedural.pack import build, load_config
@@ -345,6 +347,99 @@ def isolated_keys(inputs, runner, monkeypatch):
         calls,
         external_usd,
     )
+
+
+@pytest.fixture
+def phase_b_study(inputs, isolated_keys, monkeypatch):
+    parent, cases = inputs
+    inference, history, _, anchor, usages, limits, _, _, _ = isolated_keys
+    limits[0] = 15
+    usages[0] = 10
+    original = history._request
+
+    def history_with_funds(path, *, body=None, authenticated=True):
+        reply = original(path, body=body, authenticated=authenticated)
+        if path == "/credits":
+            reply["data"]["total_credits"] = 20
+        return reply
+
+    monkeypatch.setattr(history, "_request", history_with_funds)
+    monkeypatch.setattr(phase_b, "historical_controls", lambda _: history.controls)
+    plan = select(parent, cases).execution
+    first = plan.ordered[0]
+    body = Driver.start(cases[first.task_id], "1" * 64, first.assignment_id).request(plan)
+    study = phase_b.Study(
+        plan,
+        cases,
+        "2" * 64,
+        "3" * 64,
+        digest(body),
+        anchor.generation,
+        Decimal("0.001"),
+        frozenset({anchor.generation.meter.generation}),
+    )
+    return study, inference, history, limits
+
+
+def test_phase_b_live_contract_completes_all_48_offline(phase_b_study, tmp_path):
+    study, inference, history, _ = phase_b_study
+
+    def clock():
+        return inference.now
+
+    offer, transport = phase_b.preflight(
+        study, inference, history, clock=clock, pause=inference.wait
+    )
+    target = tmp_path / "phase-b"
+    phase_b.collect(study, target, offer, transport, clock=clock, pause=inference.wait)
+    original = (target / "journal.sqlite3").read_bytes()
+    report = phase_b.verify(study, target)
+    entries = [entry for row in report.trace for entry in row.entries]
+    assert report.ending.reason == "complete" and report.account_reconciled
+    assert report.source == "synthetic_qa_fixture" and report.review_status == "review_pending"
+    assert len(report.trace) == 48 and all(
+        row.score and row.score.reward == 1 for row in report.trace
+    )
+    assert report.dispatch_markers == report.logical_actions == inference.requests == 1269
+    assert [entry.physical for entry in entries] == list(range(568, 1837))
+    assert entries[0].request_sha256 == study.first_body_sha256
+    assert report.phase_b_settled_usd == Decimal("0.126900")
+    assert report.cumulative_settled_usd == Decimal("3.038744172")
+    assert (target / "journal.sqlite3").read_bytes() == original
+    with pytest.raises(FileExistsError):
+        phase_b.collect(study, target, offer, transport, clock=clock, pause=inference.wait)
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        db.execute("DELETE FROM turn WHERE physical=568")
+    with pytest.raises(PackError, match="scope or budget"):
+        phase_b.verify(study, target)
+
+
+def test_phase_b_low_key_headroom_and_late_missing_receipt(phase_b_study, tmp_path):
+    study, inference, history, limits = phase_b_study
+
+    def clock():
+        return inference.now
+
+    limits[0] = 10
+    with pytest.raises(CollectionBlocked, match="headroom_below_approved_cap"):
+        phase_b.preflight(study, inference, history, clock=clock, pause=inference.wait)
+    assert inference.requests == 0
+    limits[0] = 15
+    inference.fault = "pending"
+    offer, transport = phase_b.preflight(
+        study, inference, history, clock=clock, pause=inference.wait
+    )
+    phase_b.collect(
+        study, tmp_path / "pending", offer, transport, clock=clock, pause=inference.wait
+    )
+    report = phase_b.verify(study, tmp_path / "pending")
+    assert report.ending.reason == "generation_settlement_unavailable"
+    assert report.dispatch_markers == inference.requests == 1
+    assert report.logical_actions == 0 and report.held_usd == Decimal("0.309068")
+    assert report.trace[0].status == "provider_failed"
+    assert all(row.status == "not_run" for row in report.trace[1:])
+    edge = phase_b.REMAINING - offer.reserve_per_request_usd
+    assert phase_b._room(offer, edge) and not phase_b._room(offer, edge + Decimal("0.000000001"))
 
 
 @pytest.mark.parametrize(
