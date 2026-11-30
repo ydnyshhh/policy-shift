@@ -44,6 +44,7 @@ from policyshift.m17_live.continuation import (
     verify_link,
 )
 from policyshift.m17_live.phase_b import runner as phase_b
+from policyshift.m17_live.phase_b.linked import runner as phase_b_linked
 from policyshift.m17_live.preflight import Billing, LiveClient, preflight
 from policyshift.m17_live.request11_resume import Row
 from policyshift.procedural.pack import build, load_config
@@ -440,6 +441,149 @@ def test_phase_b_low_key_headroom_and_late_missing_receipt(phase_b_study, tmp_pa
     assert all(row.status == "not_run" for row in report.trace[1:])
     edge = phase_b.REMAINING - offer.reserve_per_request_usd
     assert phase_b._room(offer, edge) and not phase_b._room(offer, edge + Decimal("0.000000001"))
+
+
+@pytest.fixture
+def phase_b_original_stop(phase_b_study, isolated_keys, tmp_path):
+    study, inference, history, _ = phase_b_study
+    outside = isolated_keys[-1]
+
+    def clock():
+        return inference.now
+
+    def drift_on_turn_17(delay):
+        inference.wait(delay)
+        if inference.requests == 17:
+            outside[0] = Decimal("0.010677600")
+
+    offer, transport = phase_b.preflight(
+        study, inference, history, clock=clock, pause=inference.wait
+    )
+    original = tmp_path / "original"
+    phase_b.collect(study, original, offer, transport, clock=clock, pause=drift_on_turn_17)
+    report = phase_b.verify(study, original)
+    assert report.ending.reason == phase_b_linked.PREFIX_STOP and report.logical_actions == 17
+    summary = encode(report)
+    (original / "summary.json").write_bytes(summary)
+    _, meta, rows = phase_b._read_segment(original)
+    run = phase_b._bind_launch(study, phase_b.Offer.model_validate_json(meta["preflight"]))
+    state, _ = phase_b._scan(study, run, rows)
+    row = study.plan.ordered[state.position]
+    worker = phase_b._worker(state, study.cases, run, row)
+    body = worker.request(study.plan)
+    cursor = phase_b_linked.Cursor(
+        conditions=(),
+        prior_journal_sha256=report.journal_sha256,
+        prior_summary_sha256=digest(summary),
+        post_stop_billing_sha256="4" * 64,
+        unchanged_plan_sha256=study.plan.sha256,
+        unchanged_scope_sha256=study.scope_sha256,
+        assignment_id=row.assignment_id,
+        applied_prefix=17,
+        next_physical=585,
+        next_logical=18,
+        first_new_request_bytes=len(body),
+        first_new_request_sha256=digest(body),
+        outstanding_hold_usd=Decimal(0),
+        cumulative_cap_usd=Decimal(15),
+        cumulative_settled_usd=report.cumulative_settled_usd,
+        remaining_cumulative_usd=Decimal(15) - report.cumulative_settled_usd,
+    )
+    return study, original, cursor, inference, history, clock, outside
+
+
+def test_linked_phase_b_completes_all_48_and_keeps_shared_activity_separate(
+    phase_b_original_stop,
+    tmp_path,
+):
+    study, original, cursor, inference, history, clock, outside = phase_b_original_stop
+    sha = digest(encode(cursor))
+    prefix = phase_b_linked.bind(study, original, cursor, sha)
+    before = {path: path.read_bytes() for path in original.iterdir()}
+    offer, transport = phase_b_linked.preflight(
+        prefix,
+        inference,
+        history,
+        clock=clock,
+        pause=inference.wait,
+    )
+
+    def wait_with_outside_usage(delay):
+        inference.wait(delay)
+        if inference.requests >= 18:
+            outside[0] = Decimal("0.022")
+
+    target = tmp_path / "linked"
+    phase_b_linked.collect(
+        prefix,
+        target,
+        offer,
+        transport,
+        clock=clock,
+        pause=wait_with_outside_usage,
+    )
+    replay = phase_b_linked.verify(phase_b_linked.bind(study, original, cursor, sha), target)
+    assert replay.ending.reason == "complete" and replay.account_reconciled
+    assert replay.applied_prefix == 17 and replay.phase_b_logical_actions == 1269
+    assert replay.suffix_dispatches == 1252 and inference.requests == 1269
+    assert [x.physical for row in replay.trace for x in row.entries] == list(range(568, 1837))
+    assert all(row.score and row.score.reward == 1 for row in replay.trace)
+    assert replay.phase_b_settled_usd == Decimal("0.1269")
+    assert replay.preflight_outside_account_usd == Decimal("0.010677600")
+    assert replay.suffix_outside_account_at_least_usd == Decimal("0.011322400")
+    assert before == {path: path.read_bytes() for path in original.iterdir()}
+    with pytest.raises(FileExistsError):
+        phase_b_linked.collect(prefix, target, offer, transport, clock=clock, pause=inference.wait)
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        db.execute("DELETE FROM turn WHERE physical=585")
+    with pytest.raises(PackError, match="scope or funding"):
+        phase_b_linked.verify(phase_b_linked.bind(study, original, cursor, sha), target)
+
+
+def test_linked_phase_b_blocks_unstable_preflight_and_keeps_new_hold(
+    phase_b_original_stop,
+    tmp_path,
+):
+    study, original, cursor, inference, history, clock, outside = phase_b_original_stop
+    sha = digest(encode(cursor))
+    prefix = phase_b_linked.bind(study, original, cursor, sha)
+
+    def unstable(delay):
+        inference.wait(delay)
+        outside[0] += Decimal("0.001")
+
+    with pytest.raises(CollectionBlocked, match="stable_billing"):
+        phase_b_linked.preflight(prefix, inference, history, clock=clock, pause=unstable)
+    assert inference.requests == 17
+    with pytest.raises(PackError, match="approved first resumed request"):
+        phase_b_linked.bind(
+            study,
+            original,
+            cursor.model_copy(update={"first_new_request_sha256": "f" * 64}),
+            sha,
+        )
+    offer, transport = phase_b_linked.preflight(
+        prefix,
+        inference,
+        history,
+        clock=clock,
+        pause=inference.wait,
+    )
+    before = phase_b_linked._offer(prefix, offer)
+    edge = cursor.remaining_cumulative_usd - study.plan.historical_request_reserve_usd
+    assert phase_b_linked._room(prefix, before, phase_b_linked.Ledger(suffix=edge))
+    assert not phase_b_linked._room(
+        prefix,
+        before,
+        phase_b_linked.Ledger(suffix=edge + Decimal("0.000000001")),
+    )
+    inference.fault = "pending"
+    root = tmp_path / "held"
+    phase_b_linked.collect(prefix, root, offer, transport, clock=clock, pause=inference.wait)
+    report = phase_b_linked.verify(phase_b_linked.bind(study, original, cursor, sha), root)
+    assert report.ending.reason == "generation_settlement_unavailable"
+    assert report.suffix_dispatches == 1 and report.phase_b_logical_actions == 17
+    assert report.held_usd == Decimal("0.309068") and report.suffix_settled_usd == 0
 
 
 @pytest.mark.parametrize(
