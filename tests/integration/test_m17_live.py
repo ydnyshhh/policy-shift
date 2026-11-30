@@ -45,6 +45,7 @@ from policyshift.m17_live.continuation import (
 )
 from policyshift.m17_live.phase_b import runner as phase_b
 from policyshift.m17_live.phase_b.linked import runner as phase_b_linked
+from policyshift.m17_live.phase_b.linked.replacement import runner as phase_b_replacement
 from policyshift.m17_live.preflight import Billing, LiveClient, preflight
 from policyshift.m17_live.request11_resume import Row
 from policyshift.procedural.pack import build, load_config
@@ -584,6 +585,171 @@ def test_linked_phase_b_blocks_unstable_preflight_and_keeps_new_hold(
     assert report.ending.reason == "generation_settlement_unavailable"
     assert report.suffix_dispatches == 1 and report.phase_b_logical_actions == 17
     assert report.held_usd == Decimal("0.309068") and report.suffix_settled_usd == 0
+
+
+def test_phase_b_cancelled_replacement_preserves_30_actions_and_completes(
+    phase_b_original_stop,
+    tmp_path,
+    monkeypatch,
+):
+    study, original, cursor, inference, history, clock, _ = phase_b_original_stop
+    sha = digest(encode(cursor))
+    parent = tmp_path / "timed-out"
+    earlier = inference._request
+    cancellation_reported = [False]
+    created = datetime(2026, 11, 30, 7, 17, tzinfo=UTC)
+    cancelled_generation = "gen-m17-test-31"
+    upstream_request = "req-1796023020-fixture"
+
+    def dispatch_with_timeout(path, *, body=None, authenticated=True):
+        if body is not None and inference.requests == 30:
+            mode = inference.fault
+            inference.fault = "timeout"
+            try:
+                return earlier(path, body=body, authenticated=authenticated)
+            finally:
+                inference.fault = mode
+        if path.endswith(cancelled_generation):
+            return {
+                "data": {
+                    "id": cancelled_generation,
+                    "model": study.plan.route.upstream_model,
+                    "provider_name": "Wafer",
+                    "is_byok": False,
+                    "native_tokens_prompt": 1000,
+                    "native_tokens_completion": 10,
+                    "total_cost": "0.0001",
+                    "usage": "0.0001",
+                    "created_at": created.isoformat(),
+                    "request_id": upstream_request,
+                    "cancelled": cancellation_reported[0],
+                }
+            }
+        return earlier(path, body=body, authenticated=authenticated)
+
+    monkeypatch.setattr(inference, "_request", dispatch_with_timeout)
+
+    def original_prefix():
+        return phase_b_linked.bind(study, original, cursor, sha)
+
+    prefix = original_prefix()
+    offer, transport = phase_b_linked.preflight(
+        prefix,
+        inference,
+        history,
+        clock=clock,
+        pause=inference.wait,
+    )
+    phase_b_linked.collect(prefix, parent, offer, transport, clock=clock, pause=inference.wait)
+    prefix = original_prefix()
+    report = phase_b_linked.verify(prefix, parent)
+    assert report.ending.reason == "provider_timeout" and report.phase_b_logical_actions == 30
+    assert report.last_physical_reservation == 598 and inference.requests == 31
+    assert report.held_usd == Decimal("0.309068")
+    summary = encode(report)
+    (parent / "summary.json").write_bytes(summary)
+    cancellation_charge = Decimal("0.0001")
+    cumulative = report.cumulative_settled_usd + cancellation_charge
+    proof = phase_b_replacement.Cancellation(
+        physical_request=598,
+        created_at=created,
+        provider_request_id=upstream_request,
+        generation=Generation(
+            meter=Meter(
+                generation=cancelled_generation,
+                prompt=1000,
+                completion=10,
+                cost_usd=cancellation_charge,
+            ),
+            model=study.plan.route.upstream_model,
+            provider="Wafer",
+            is_byok=False,
+        ),
+        original_journal_sha256=report.journal_sha256,
+        original_summary_sha256=digest(summary),
+        logical_actions_applied=30,
+        billed_cancellation_usd=cancellation_charge,
+        reconciled_phase_b_settled_usd=report.phase_b_settled_usd + cancellation_charge,
+        reconciled_cumulative_settled_usd=cumulative,
+        remaining_cumulative_usd=Decimal(15) - cumulative,
+    )
+    row = study.plan.ordered[prefix.state.position]
+    worker = phase_b._worker(prefix.state, study.cases, prefix.run, row)
+    item = phase_b.request_record(
+        study.plan, prefix.run, row, worker, 599, worker.request(study.plan)
+    )
+    assert item.logical == 10
+    draft = phase_b_replacement.Draft(
+        approved_cumulative_cap_usd=Decimal(15),
+        cancellation_sha256=digest(encode(proof)),
+        cancelled_charge_usd=cancellation_charge,
+        carried_hold_after_verified_cancellation_usd=Decimal(0),
+        first_request=item,
+        last_cancellation_physical=598,
+        original_phase_b_journal_sha256=report.parent_journal_sha256,
+        parent_journal_sha256=report.journal_sha256,
+        parent_summary_sha256=digest(summary),
+        plan_sha256=study.plan.sha256,
+        scope_sha256=study.scope_sha256,
+        prefix_actions_preserved=30,
+        prefix_scored_assignments=1,
+        reconciled_cumulative_settled_usd=cumulative,
+        remaining_cumulative_usd=Decimal(15) - cumulative,
+        route=offer.route,
+    )
+
+    def recovery():
+        return phase_b_replacement.bind(original_prefix(), parent, encode(draft), encode(proof))
+
+    immutable_paths = [*original.iterdir(), *parent.iterdir()]
+    immutable = {path: path.read_bytes() for path in immutable_paths}
+    replacement = recovery()
+    assert replacement.prefix.state.logical == 30 and replacement.prefix.state.held == 0
+    with pytest.raises(PackError, match="approved replacement"):
+        phase_b_replacement.bind(
+            original_prefix(),
+            parent,
+            encode(draft),
+            encode(proof.model_copy(update={"physical_request": 599})),
+        )
+    inference.usage += 1  # The fixture posts one billed cancellation without applying an action.
+    with pytest.raises(CollectionBlocked, match="cancellation_receipt_changed"):
+        phase_b_replacement.preflight(
+            replacement,
+            inference,
+            history,
+            clock=clock,
+            pause=inference.wait,
+        )
+    assert inference.requests == 31
+    cancellation_reported[0] = True
+    offer, transport = phase_b_replacement.preflight(
+        replacement,
+        inference,
+        history,
+        clock=clock,
+        pause=inference.wait,
+    )
+    output = tmp_path / "replacement"
+    phase_b_linked.collect(
+        replacement.prefix,
+        output,
+        offer,
+        transport,
+        clock=clock,
+        pause=inference.wait,
+    )
+    verified = phase_b_replacement.verify(recovery(), output)
+    observed = verified.result
+    assert observed.ending.reason == "complete" and observed.account_reconciled
+    assert all(row.score and row.score.reward == 1 for row in observed.trace)
+    assert observed.phase_b_dispatches == 1270 and observed.phase_b_logical_actions == 1269
+    assert observed.phase_b_settled_usd == Decimal("0.127")
+    attempts = [entry for entry in observed.trace[1].entries if entry.logical == 10]
+    assert [entry.physical for entry in attempts] == [598, 599]
+    assert attempts[0].settlement.cancelled and attempts[0].step_sha256 is None
+    assert attempts[1].step_sha256 is not None
+    assert immutable == {path: path.read_bytes() for path in immutable_paths}
 
 
 @pytest.mark.parametrize(
