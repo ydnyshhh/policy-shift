@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -44,9 +45,15 @@ from policyshift.m17_live.continuation import (
     verify_link,
 )
 from policyshift.m17_live.phase_b import runner as phase_b
+from policyshift.m17_live.phase_b.deferred import runner as phase_b_deferred
 from policyshift.m17_live.phase_b.linked import runner as phase_b_linked
 from policyshift.m17_live.phase_b.linked.replacement import runner as phase_b_replacement
-from policyshift.m17_live.preflight import Billing, LiveClient, preflight
+from policyshift.m17_live.preflight import (
+    Billing,
+    LiveClient,
+    LookupEvent,
+    preflight,
+)
 from policyshift.m17_live.request11_resume import Row
 from policyshift.procedural.pack import build, load_config
 from policyshift.procedural.qa import Summary
@@ -750,6 +757,141 @@ def test_phase_b_cancelled_replacement_preserves_30_actions_and_completes(
     assert attempts[0].settlement.cancelled and attempts[0].step_sha256 is None
     assert attempts[1].step_sha256 is not None
     assert immutable == {path: path.read_bytes() for path in immutable_paths}
+
+
+def test_phase_b_deferred_receipts_do_not_block_actions_or_create_unverified_scores(
+    phase_b_original_stop,
+    tmp_path,
+    monkeypatch,
+):
+    study, original, cursor, inference, history, clock, _ = phase_b_original_stop
+    opened = Event()
+    original_request = inference._request
+
+    def allow_background_to_finish(path, *, body=None, authenticated=True):
+        if body is not None and inference.requests >= 18:
+            opened.set()
+        return original_request(path, body=body, authenticated=authenticated)
+
+    monkeypatch.setattr(inference, "_request", allow_background_to_finish)
+
+    class Receipts:
+        def lookups(self, generation_id):
+            if generation_id == "gen-m17-test-18":
+                assert opened.wait(10), "The next action should dispatch before the first receipt."
+                return (LookupEvent(outcome="pending", elapsed_ms=0),)
+            meter = Meter(
+                generation=generation_id, prompt=1000, completion=10, cost_usd=Decimal("0.0001")
+            )
+            return (
+                LookupEvent(
+                    outcome="receipt",
+                    elapsed_ms=0,
+                    receipt=Generation(
+                        meter=meter,
+                        model=study.plan.route.upstream_model,
+                        provider="Wafer",
+                        is_byok=False,
+                    ),
+                ),
+            )
+
+    def make_prefix():
+        saved = phase_b_linked.bind(study, original, cursor, digest(encode(cursor)))
+        old = saved.report
+        last = saved.state.last
+        assert last is not None and last.settlement is not None
+        generation = last.settlement.generation
+        cancellation = phase_b_replacement.Cancellation(
+            physical_request=584,
+            generation=generation,
+            created_at=datetime.now(UTC),
+            provider_request_id="fixture",
+            original_journal_sha256=old.journal_sha256,
+            original_summary_sha256=cursor.prior_summary_sha256,
+            logical_actions_applied=17,
+            billed_cancellation_usd=Decimal("0.0001"),
+            reconciled_phase_b_settled_usd=old.phase_b_settled_usd,
+            reconciled_cumulative_settled_usd=old.cumulative_settled_usd,
+            remaining_cumulative_usd=cursor.remaining_cumulative_usd,
+        )
+        base_spent = old.cumulative_settled_usd
+        earlier = phase_b_linked.Report(
+            source=old.source,
+            parent_journal_sha256=old.journal_sha256,
+            parent_summary_sha256=cursor.prior_summary_sha256,
+            journal_sha256=old.journal_sha256,
+            offer_sha256=old.preflight_sha256,
+            approved_cursor_sha256=saved.cursor_sha256,
+            ending=old.ending,
+            applied_prefix=17,
+            suffix_dispatches=0,
+            phase_b_dispatches=17,
+            phase_b_logical_actions=17,
+            last_physical_reservation=584,
+            suffix_settled_usd=Decimal(0),
+            phase_b_settled_usd=old.phase_b_settled_usd,
+            cumulative_settled_usd=base_spent,
+            held_usd=Decimal("0.309068"),
+            account_reconciled=False,
+            preflight_outside_account_usd=Decimal(0),
+            suffix_outside_account_at_least_usd=Decimal(0),
+            trace=old.trace,
+        )
+        envelope = phase_b_replacement.Report(
+            approved_draft_sha256=saved.cursor_sha256,
+            cancellation_sha256=digest(encode(cancellation)),
+            cancelled_physical=584,
+            cancelled_receipt=last.settlement,
+            result=earlier,
+        )
+        recovery = phase_b_replacement.Replacement(
+            saved,
+            saved.cursor_sha256,
+            digest(encode(cancellation)),
+            cancellation,
+        )
+        row = study.plan.ordered[0]
+        worker = phase_b._worker(saved.state, study.cases, saved.run, row)
+        first = phase_b.request_record(
+            study.plan, saved.run, row, worker, 585, worker.request(study.plan)
+        )
+        return phase_b_deferred.Prefix(
+            recovery, envelope, original, cursor.prior_summary_sha256, first
+        )
+
+    prefix = make_prefix()
+    offer = phase_b_deferred.preflight(prefix, inference, history)
+    target = tmp_path / "deferred"
+    phase_b_deferred.collect(
+        prefix,
+        target,
+        offer,
+        inference,
+        Receipts(),
+        clock=clock,
+        pause=inference.wait,
+    )
+    recovered = phase_b_deferred.verify(make_prefix(), target)
+    assert recovered.ending.reason == "complete"
+    assert (
+        opened.is_set()
+        and recovered.suffix_dispatches == recovered.suffix_responses_applied == 1252
+    )
+    assert recovered.suffix_receipts == 1251 and recovered.held_usd == Decimal("0.618136")
+    assert sum(row.score is not None for row in recovered.trace) == 47
+    assert recovered.unverified_assignments == (study.plan.ordered[0].assignment_id,)
+    assert recovered.cumulative_settled_usd == Decimal("3.038644172")
+    with sqlite3.connect(target / "journal.sqlite3") as db:
+        (raw,) = db.execute("SELECT body FROM turn WHERE physical=586").fetchone()
+        item = phase_b_deferred.DeferredTurn.model_validate_json(raw)
+        assert item.receipt_booked_after >= 586
+        db.execute(
+            "UPDATE turn SET body=? WHERE physical=586",
+            (encode(item.model_copy(update={"receipt_booked_after": 585})),),
+        )
+    with pytest.raises(PackError, match="observable request range"):
+        phase_b_deferred.verify(make_prefix(), target)
 
 
 @pytest.mark.parametrize(
