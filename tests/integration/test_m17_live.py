@@ -46,6 +46,7 @@ from policyshift.m17_live.continuation import (
 )
 from policyshift.m17_live.phase_b import runner as phase_b
 from policyshift.m17_live.phase_b.deferred import runner as phase_b_deferred
+from policyshift.m17_live.phase_b.deferred.restart import runner as phase_b_restart
 from policyshift.m17_live.phase_b.linked import runner as phase_b_linked
 from policyshift.m17_live.phase_b.linked.replacement import runner as phase_b_replacement
 from policyshift.m17_live.preflight import (
@@ -759,10 +760,12 @@ def test_phase_b_cancelled_replacement_preserves_30_actions_and_completes(
     assert immutable == {path: path.read_bytes() for path in immutable_paths}
 
 
+@pytest.mark.parametrize("restart_after_timeout", [False, True], ids=["unverified", "restart"])
 def test_phase_b_deferred_receipts_do_not_block_actions_or_create_unverified_scores(
     phase_b_original_stop,
     tmp_path,
     monkeypatch,
+    restart_after_timeout,
 ):
     study, original, cursor, inference, history, clock, _ = phase_b_original_stop
     opened = Event()
@@ -771,6 +774,13 @@ def test_phase_b_deferred_receipts_do_not_block_actions_or_create_unverified_sco
     def allow_background_to_finish(path, *, body=None, authenticated=True):
         if body is not None and inference.requests >= 18:
             opened.set()
+        if restart_after_timeout and body is not None and inference.requests == 30:
+            previous = inference.fault
+            inference.fault = "timeout"
+            try:
+                return original_request(path, body=body, authenticated=authenticated)
+            finally:
+                inference.fault = previous
         return original_request(path, body=body, authenticated=authenticated)
 
     monkeypatch.setattr(inference, "_request", allow_background_to_finish)
@@ -779,7 +789,8 @@ def test_phase_b_deferred_receipts_do_not_block_actions_or_create_unverified_sco
         def lookups(self, generation_id):
             if generation_id == "gen-m17-test-18":
                 assert opened.wait(10), "The next action should dispatch before the first receipt."
-                return (LookupEvent(outcome="pending", elapsed_ms=0),)
+                if not restart_after_timeout:
+                    return (LookupEvent(outcome="pending", elapsed_ms=0),)
             meter = Meter(
                 generation=generation_id, prompt=1000, completion=10, cost_usd=Decimal("0.0001")
             )
@@ -872,7 +883,83 @@ def test_phase_b_deferred_receipts_do_not_block_actions_or_create_unverified_sco
         clock=clock,
         pause=inference.wait,
     )
-    recovered = phase_b_deferred.verify(make_prefix(), target)
+    verified_prefix = make_prefix()
+    recovered = phase_b_deferred.verify(verified_prefix, target)
+    if restart_after_timeout:
+        assert recovered.ending.reason == "provider_timeout"
+        assert recovered.suffix_receipts == 13 and recovered.suffix_dispatches == 14
+        assert recovered.held_usd == Decimal("0.618136")
+        assert recovered.unverified_assignments == ()
+        summary = encode(recovered)
+        (target / "summary.json").write_bytes(summary)
+        state = verified_prefix.original.state
+        row = study.plan.ordered[state.position]
+        worker = phase_b._worker(state, study.cases, verified_prefix.original.run, row)
+        first = phase_b.request_record(
+            study.plan,
+            verified_prefix.original.run,
+            row,
+            worker,
+            599,
+            worker.request(study.plan),
+        )
+        draft = phase_b_restart.Draft(
+            note="offline fixture",
+            parent_journal_sha256=recovered.journal_sha256,
+            parent_summary_sha256=digest(summary),
+            previous_physical=598,
+            first_request=first,
+            verified_phase_b_actions=30,
+            scored_assignments=1,
+            model_and_route=offer.route,
+            cumulative_settled_usd=recovered.cumulative_settled_usd,
+            carried_hold_usd=recovered.held_usd,
+            remaining_cap_after_hold_usd=Decimal(15)
+            - recovered.cumulative_settled_usd
+            - recovered.held_usd,
+        )
+        with pytest.raises(PackError, match="holds differ"):
+            phase_b_restart.bind(
+                make_prefix(),
+                target,
+                encode(draft.model_copy(update={"carried_hold_usd": Decimal(0)})),
+            )
+        restart = phase_b_restart.bind(make_prefix(), target, encode(draft))
+        before = {path: path.read_bytes() for path in target.iterdir()}
+        new_offer = phase_b_deferred.preflight(restart.prefix, inference, history)
+        binding = phase_b_restart.manifest(restart, new_offer)
+        assert binding.first_physical == 599 and binding.carried_hold_usd == Decimal("0.618136")
+        output = tmp_path / "restart"
+        phase_b_deferred.collect(
+            restart.prefix,
+            output,
+            new_offer,
+            inference,
+            Receipts(),
+            clock=clock,
+            pause=inference.wait,
+        )
+        verified = phase_b_restart.verify(
+            phase_b_restart.bind(make_prefix(), target, encode(draft)), output, binding
+        )
+        assert verified.result.ending.reason == "complete"
+        assert (
+            verified.phase_b_applied_responses
+            == verified.phase_b_independently_receipted_actions
+            == 1269
+        )
+        assert verified.result.suffix_receipts == verified.result.suffix_dispatches == 1239
+        assert sum(item.score is not None for item in verified.result.trace) == 48
+        assert verified.result.held_usd == Decimal("0.618136")
+        assert verified.result.cumulative_settled_usd == Decimal("3.038744172")
+        with pytest.raises(PackError, match="frozen replacement binding"):
+            phase_b_restart.verify(
+                phase_b_restart.bind(make_prefix(), target, encode(draft)),
+                output,
+                binding.model_copy(update={"first_physical": 600}),
+            )
+        assert before == {path: path.read_bytes() for path in target.iterdir()}
+        return
     assert recovered.ending.reason == "complete"
     assert (
         opened.is_set()
