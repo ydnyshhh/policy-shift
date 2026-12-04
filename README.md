@@ -4,7 +4,7 @@
 
 PolicyShift is an AI safety benchmark for that question. An agent might still be able to read a document after permission to cite it is withdrawn. A review might require a different decision, or a cancelled work item might come back. PolicyShift checks whether the agent follows the current policy and delivers the work the user still needs.
 
-[Quickstart](#quickstart) · [How it works](#how-it-works) · [Environments](#environments) · [Experiments](#experiments) · [Reviewer dashboard](#reviewer-dashboard) · [License](#license)
+[Quickstart](#quickstart) · [How it works](#how-it-works) · [Environments](#environments) · [Experiments](#experiments) · [Run with Harbor](#run-with-harbor) · [Reviewer dashboard](#reviewer-dashboard) · [License](#license)
 
 ## Quickstart
 
@@ -83,6 +83,17 @@ uv run --locked --offline python -m policyshift.procedural verify-qa --dataset a
 ```
 
 Inspect the manifest and task and pair indexes for dataset identity and coverage. Use the `agent/` subtree for agent-facing initial observations and action schema. The `trusted/` and `reviewer/` views hold the separate host and reviewer evidence. [Procedural dataset design](docs/milestones/M12.md)
+
+## Run with Harbor
+
+Export native Harbor tasks from the generated procedural-v2 dataset. This example selects the three purchase-review variants at one seed and runs Harbor's scripted Oracle agent in Linux Docker without model calls.
+
+```console
+uv run --locked --offline python -m policyshift.harbor export --dataset artifacts/release-v2-dataset --seed 120307 --scenario purchase_review --output artifacts/harbor-purchase-review
+uv tool run --from harbor==0.28.0 harbor run --path artifacts/harbor-purchase-review --agent oracle --env docker --jobs-dir artifacts/harbor-jobs
+```
+
+Omit both filters to export all 120 tasks. Each trial uses the existing procedural simulator and evaluator. [Harbor setup, agent interface and result files](docs/harbor.md)
 
 ## Reviewer dashboard
 
