@@ -29,3 +29,13 @@ mypy src
 ```
 
 The local Harbor job is under `artifacts/harbor-check/jobs/purchase-oracle/`. No model calls, paid runs, publication or deployment occurred. Manual review stays pending. The verified Harbor path is procedural v2 on local Linux Docker with the Oracle agent. Legacy v1, hosted runners and model-backed Harbor agents remain unqualified. [Run guide](../harbor.md)
+
+## Full procedural qualification
+
+The December 4, 2026 full run used Harbor 0.28.0, local Linux Docker and eight concurrent scripted Oracle trials. Its source dataset SHA-256 is `1841bfc7b546a2ab8bacfe80fd70812131864ca9288b29fcf4c815dc0bea6f0f`.
+
+- **120/120 tasks earned strict reward 1.0** with full utility, attempt compliance and execution compliance. The control, restricted and restored variants each scored 40/40 across 40 complete triplets.
+- The job finished in 26m 18s with zero task failures, exceptions, retries or cancellations. The audit found zero missing, duplicate or unexpected trials.
+- The audit replayed 2,220 scripted actions and matched each result to its canonical task and pair identities, saved PolicyShift verifier score and Harbor reward. It recorded 360 per-file SHA-256 digests across the trial results and verifier files.
+
+The full job, generated tasks and audit remain local. No model calls were made. This qualification covers the scripted reference on the development dataset, with manual review pending. [Scenario breakdown and reproduction commands](../harbor.md#full-oracle-run)

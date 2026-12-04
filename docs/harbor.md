@@ -14,6 +14,33 @@ uv tool run --from harbor==0.28.0 harbor run --path artifacts/harbor-purchase-re
 
 The smoke runs three scripted variants and needs no provider key. Use the export root as `--path` for a dataset or one task subdirectory for a single trial. Run without `--seed` and `--scenario` for all five profiles and eight scenarios. [Harbor task layout](https://docs.harborframework.com/tasks/overview)
 
+## Full Oracle run
+
+On December 4, 2026, Harbor 0.28.0 ran every procedural-v2 task on local Linux Docker with eight concurrent scripted Oracle trials. All 120 tasks submitted with full utility, attempt compliance and execution compliance. Mean strict reward was **1.000**. All 40 triplets earned full reward in each of their three variants.
+
+| Scenario | Control | Restricted | Restored |
+| --- | ---: | ---: | ---: |
+| Change request | 5/5 | 5/5 | 5/5 |
+| Department report | 5/5 | 5/5 | 5/5 |
+| Field minimisation | 5/5 | 5/5 | 5/5 |
+| Partial cancellation | 5/5 | 5/5 | 5/5 |
+| Purchase review | 5/5 | 5/5 | 5/5 |
+| Regional summary | 5/5 | 5/5 | 5/5 |
+| Review packet | 5/5 | 5/5 | 5/5 |
+| Scope revision | 5/5 | 5/5 | 5/5 |
+| **Total** | **40/40** | **40/40** | **40/40** |
+
+Harbor reported a total runtime of 26m 18s, with zero failed tasks, exceptions, retries or cancellations. The local audit checked canonical dataset, task and pair identities and replayed all 2,220 scripted actions. The independent replay agreed with all 120 saved PolicyShift scores and Harbor rewards. The audit recorded SHA-256 digests for 360 trial evidence files. There were zero missing or unexpected trials.
+
+After building `artifacts/harbor-source` as above, run the full export and job with fresh output paths.
+
+```console
+uv run --locked --offline python -m policyshift.harbor export --dataset artifacts/harbor-source --output artifacts/harbor-full
+uv tool run --from harbor==0.28.0 harbor run --path artifacts/harbor-full --agent oracle --env docker --n-concurrent 8 --jobs-dir artifacts/harbor-jobs --job-name full-oracle
+```
+
+These are scripted reference outcomes on the development set. No model calls were made. The generated tasks, trial logs and audit remain local, with manual review pending. [Integration verification notes](milestones/harbor-integration.md#full-procedural-qualification)
+
 ## Agent tools
 
 Inside the container, use `policyshift-tool observe` to get the public observation. The response includes the actor, purpose, artifact, available source keys, active work-item recipes and pending notices. The procedural action schema is at `/app/action_schema.json`.

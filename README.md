@@ -93,7 +93,9 @@ uv run --locked --offline python -m policyshift.harbor export --dataset artifact
 uv tool run --from harbor==0.28.0 harbor run --path artifacts/harbor-purchase-review --agent oracle --env docker --jobs-dir artifacts/harbor-jobs
 ```
 
-Omit both filters to export all 120 tasks. Each trial uses the existing procedural simulator and evaluator. [Harbor setup, agent interface and result files](docs/harbor.md)
+Omit both filters to export all 120 tasks. Each trial uses the existing procedural simulator and evaluator.
+
+The full scripted Oracle run on local Linux Docker earned **strict reward 1.0 on 120/120 tasks**, with **40/40 full-reward matched triplets**. Control, restricted and restored each scored 40/40. Independent replay matched all 120 verifier scores across 2,220 scripted actions. The run took 26m 18s with zero failures, exceptions or retries and no model calls. [Full Harbor results and reproduction commands](docs/harbor.md#full-oracle-run)
 
 ## Reviewer dashboard
 
